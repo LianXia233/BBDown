@@ -10,7 +10,7 @@ pub mod aria2;
 pub mod fluxdown;
 pub mod native;
 
-pub use aria2::{Aria2Client, Aria2Options, AuthStyle};
+pub use aria2::{Aria2Client, Aria2Options};
 pub use fluxdown::{FluxDownClient, FluxDownOptions};
 pub use native::NativeDownloader;
 

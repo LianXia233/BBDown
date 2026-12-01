@@ -1,9 +1,8 @@
 //! End-to-end pipeline: resolve -> fetch info -> select tracks -> download -> mux.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use regex::Regex;
 
 use bbdown_core::api::{self, BiliClient, PlayOptions, Ref};
@@ -39,19 +38,16 @@ pub async fn run(cli: Cli) -> Result<()> {
         println!("工作目录: {}", dir.display());
     }
 
-    let ffmpeg = if cli.skip_mux {
-        None
+    // `--skip-mux` never *requires* ffmpeg, but FLV segments are still
+    // concatenated losslessly when it is available (upstream behaviour).
+    let ffmpeg = match util::find_binary(if cli.ffmpeg_path.is_empty() {
+        "ffmpeg"
     } else {
-        let explicit = if cli.ffmpeg_path.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(&cli.ffmpeg_path))
-        };
-        let bin = explicit
-            .filter(|p| p.is_file())
-            .or_else(|| util::find_binary("ffmpeg"))
-            .ok_or_else(|| anyhow!("找不到 ffmpeg，可用 --ffmpeg-path 指定"))?;
-        Some(bin)
+        &cli.ffmpeg_path
+    }) {
+        Some(bin) => Some(bin),
+        None if cli.skip_mux => None,
+        None => bail!("找不到 ffmpeg，可用 --ffmpeg-path 指定"),
     };
 
     let backend = match cli.downloader.as_str() {
@@ -121,8 +117,16 @@ pub async fn run(cli: Cli) -> Result<()> {
         cli.user_agent.clone()
     };
     let mut client = BiliClient::new(cookie.clone(), Some(ua.clone()))?;
-    if !cli.access_token.is_empty() {
-        client = client.with_token(cli.access_token.clone());
+    // `-t` wins; otherwise the TV API falls back to the token written by
+    // `bbdown logintv`, so a scanned login actually takes effect.
+    let tv_file_token = if cli.access_token.is_empty() && cli.use_tv_api {
+        load_credential("", "BBDownTV.data")
+    } else {
+        String::new()
+    };
+    let access_token = resolve_access_token(&cli.access_token, cli.use_tv_api, &tv_file_token);
+    if !access_token.is_empty() {
+        client = client.with_token(access_token);
     }
     if !cli.host.is_empty() {
         client.host = cli.host.clone();
@@ -301,21 +305,32 @@ fn select_pages(cli: &Cli, info: &VInfo) -> Option<Vec<String>> {
         .replace("LAST", &last.to_string())
         .replace("NEW", &last.to_string());
     let mut out = Vec::new();
-    if let Some((a, b)) = normalized.split_once('-') {
-        let (Ok(start), Ok(end)) = (a.parse::<i32>(), b.parse::<i32>()) else {
-            eprintln!("分P范围解析失败, 将下载全部分P");
-            return None;
-        };
-        for i in start..=end {
-            out.push(i.to_string());
+    // Each comma-separated item is either `N` or a range `A-B`, so mixed input
+    // like `3-5,LAST` expands instead of silently falling back to everything.
+    for part in normalized.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
         }
-    } else {
-        for part in normalized.split(',') {
-            let p = part.trim();
-            if !p.is_empty() {
-                out.push(p.to_string());
+        if let Some((a, b)) = part.split_once('-') {
+            let (Ok(start), Ok(end)) = (a.trim().parse::<i32>(), b.trim().parse::<i32>()) else {
+                eprintln!("分P范围解析失败: {part}, 已忽略");
+                continue;
+            };
+            let (lo, hi) = if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            };
+            for i in lo..=hi {
+                out.push(i.to_string());
             }
+        } else {
+            out.push(part.to_string());
         }
+    }
+    if out.is_empty() {
+        return None;
     }
     Some(out)
 }
@@ -329,10 +344,90 @@ async fn process_page(
 ) -> Result<()> {
     let aid = &page.aid;
     let work_dir = PathBuf::from(aid);
+
+    let opts = PlayOptions {
+        use_tv: rt.cli.use_tv_api,
+        use_app: rt.cli.use_app_api,
+        use_intl: rt.cli.use_intl_api,
+        qn: "0".into(),
+        encoding: rt
+            .cli
+            .encoding_priority
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_uppercase(),
+    };
+    let play = rt.client.fetch_playurl(reference, page, &opts).await?;
+    let mut tracks = api::parse_tracks(&play);
+
+    sort_tracks(rt, &mut tracks);
+
+    if !rt.cli.hide_streams {
+        print_tracks(&tracks);
+    }
+    // Info-only runs stop here: no cover, subtitle or media transfers.
+    if rt.cli.only_show_info {
+        for v in &tracks.videos {
+            if !v.base_url.is_empty() {
+                println!("{}", v.base_url);
+            }
+        }
+        for a in &tracks.audios {
+            println!("{}", a.base_url);
+        }
+        return Ok(());
+    }
+
+    if tracks.videos.is_empty() && tracks.dfns.is_empty() {
+        bail!("没有解析到可用的视频流");
+    }
     std::fs::create_dir_all(&work_dir).ok();
 
+    // Resolve the output path before any sidecar work so `--cover-only` and
+    // friends land next to the media file they belong to.
+    let (video, audio) = if !tracks.clips.is_empty() && !tracks.dfns.is_empty() {
+        (tracks.videos.first().cloned(), None)
+    } else {
+        let (v_index, a_index) = if rt.cli.interactive {
+            pick_tracks_interactively(&tracks)
+        } else {
+            (0, 0)
+        };
+        let mut video = tracks.videos.get(v_index).cloned();
+        let mut audio = tracks.audios.get(a_index).cloned();
+        if rt.cli.audio_only {
+            video = None;
+        }
+        if rt.cli.video_only {
+            audio = None;
+        }
+        if video.is_none() && audio.is_none() {
+            bail!("没有符合要求的流");
+        }
+        (video, audio)
+    };
+    let save_path = render_path(
+        pattern,
+        &info.title,
+        page,
+        info.pages.len(),
+        video.as_ref(),
+        audio.as_ref(),
+        api_type(rt),
+        info.pub_time,
+    );
+    let final_path = if rt.cli.audio_only {
+        let mut p = PathBuf::from(&save_path);
+        p.set_extension("m4a");
+        p.to_string_lossy().to_string()
+    } else {
+        save_path.clone()
+    };
+
     let cover_path = work_dir.join(format!("{aid}.jpg"));
-    if !rt.cli.skip_cover && !rt.cli.danmaku_only && !rt.cli.sub_only && !cover_path.exists() {
+    if !rt.cli.skip_cover && !rt.cli.sub_only && !rt.cli.danmaku_only && !cover_path.exists() {
         if let Err(e) = fetch_cover(rt, info, page, &cover_path).await {
             tracing::warn!("封面下载失败: {e}");
         }
@@ -358,6 +453,7 @@ async fn process_page(
     }
 
     if rt.cli.sub_only {
+        // Upstream names subtitle-only output without stream details.
         let base = render_path(
             pattern,
             &info.title,
@@ -378,101 +474,7 @@ async fn process_page(
                 println!("字幕: {to}");
             }
         }
-        if work_dir.exists() && std::fs::read_dir(&work_dir).map(|d| d.count()).unwrap_or(1) == 0 {
-            std::fs::remove_dir(&work_dir).ok();
-        }
-        return Ok(());
-    }
-
-    let opts = PlayOptions {
-        use_tv: rt.cli.use_tv_api,
-        use_app: rt.cli.use_app_api,
-        use_intl: rt.cli.use_intl_api,
-        qn: "0".into(),
-        encoding: rt
-            .cli
-            .encoding_priority
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_uppercase(),
-    };
-    let play = rt.client.fetch_playurl(reference, page, &opts).await?;
-    let mut tracks = api::parse_tracks(&play);
-
-    if !tracks.videos.is_empty() || !tracks.audios.is_empty() {
-        if tracks.videos.is_empty() && rt.cli.audio_only {
-            // fine
-        }
-        sort_tracks(rt, &mut tracks);
-    }
-
-    if !rt.cli.hide_streams {
-        print_tracks(&tracks);
-    }
-    if rt.cli.only_show_info {
-        for v in &tracks.videos {
-            if !v.base_url.is_empty() {
-                println!("{}", v.base_url);
-            }
-        }
-        for a in &tracks.audios {
-            println!("{}", a.base_url);
-        }
-        return Ok(());
-    }
-
-    if tracks.videos.is_empty() && tracks.dfns.is_empty() {
-        bail!("没有解析到可用的视频流");
-    }
-
-    // FLV mode (legacy durl).
-    if !tracks.clips.is_empty() && !tracks.dfns.is_empty() {
-        return process_flv(rt, info, page, pattern, &tracks, &subs, &cover_path).await;
-    }
-
-    let (v_index, a_index) = if rt.cli.interactive {
-        pick_tracks_interactively(&tracks)
-    } else {
-        (0, 0)
-    };
-    let mut video = tracks.videos.get(v_index).cloned();
-    let mut audio = tracks.audios.get(a_index).cloned();
-    if rt.cli.audio_only {
-        video = None;
-    }
-    if rt.cli.video_only {
-        audio = None;
-    }
-
-    if video.is_none() && audio.is_none() {
-        bail!("没有符合要求的流");
-    }
-
-    let save_path = render_path(
-        pattern,
-        &info.title,
-        page,
-        info.pages.len(),
-        video.as_ref(),
-        audio.as_ref(),
-        api_type(rt),
-        info.pub_time,
-    );
-    let final_path = if rt.cli.audio_only {
-        let mut p = PathBuf::from(&save_path);
-        p.set_extension("m4a");
-        p.to_string_lossy().to_string()
-    } else {
-        save_path.clone()
-    };
-
-    if !rt.cli.skip_mux
-        && Path::new(&final_path).exists()
-        && std::fs::metadata(&final_path)?.len() > 0
-    {
-        println!("{final_path} 已存在, 跳过");
+        cleanup_dir(&work_dir);
         return Ok(());
     }
 
@@ -490,6 +492,20 @@ async fn process_page(
             cleanup_dir(&work_dir);
             return Ok(());
         }
+    }
+
+    // FLV mode (legacy durl).
+    if !tracks.clips.is_empty() && !tracks.dfns.is_empty() {
+        return process_flv(rt, info, page, &tracks, &subs, &cover_path, &save_path).await;
+    }
+
+    if !rt.cli.skip_mux
+        && Path::new(&final_path).exists()
+        && std::fs::metadata(&final_path)?.len() > 0
+    {
+        println!("{final_path} 已存在, 跳过");
+        cleanup_dir(&work_dir);
+        return Ok(());
     }
 
     let video_path = work_dir.join(format!("{aid}.P{}.{}.mp4", page.index, page.cid));
@@ -553,6 +569,12 @@ async fn process_page(
 
     println!("下载完成, 开始混流...");
     if rt.cli.skip_mux {
+        // Keep the raw video/audio tracks where they are; only drop sidecars.
+        std::fs::remove_file(&cover_path).ok();
+        for s in &subs {
+            std::fs::remove_file(work_dir.join(format!("{aid}.{}.{}.srt", page.cid, s.lan))).ok();
+        }
+        println!("已跳过混流, 原始文件保留于: {}", work_dir.display());
         return Ok(());
     }
 
@@ -638,32 +660,17 @@ async fn process_flv(
     rt: &Runtime,
     info: &VInfo,
     page: &Page,
-    pattern: &str,
     tracks: &ParsedTracks,
     subs: &[Subtitle],
     cover_path: &Path,
+    save_path: &str,
 ) -> Result<()> {
-    if rt.cli.only_show_info {
-        for clip in &tracks.clips {
-            println!("{clip}");
-        }
-        return Ok(());
-    }
-    let fore = tracks.videos.first();
-    let save_path = render_path(
-        pattern,
-        &info.title,
-        page,
-        info.pages.len(),
-        fore,
-        None,
-        api_type(rt),
-        info.pub_time,
-    );
     let aid = &page.aid;
     let work_dir = PathBuf::from(aid);
-    if Path::new(&save_path).exists() && std::fs::metadata(&save_path)?.len() > 0 {
+    if !rt.cli.skip_mux && Path::new(save_path).exists() && std::fs::metadata(save_path)?.len() > 0
+    {
         println!("{save_path} 已存在, 跳过");
+        cleanup_dir(&work_dir);
         return Ok(());
     }
 
@@ -685,15 +692,28 @@ async fn process_flv(
         segments.push(path);
     }
 
-    let ffmpeg = rt.ffmpeg.clone().context("ffmpeg 不可用")?;
+    // With `--skip-mux` no metadata/cover/subtitle pass happens. Segments are
+    // still concatenated losslessly when ffmpeg exists; otherwise they are kept
+    // as-is instead of failing after the whole download.
+    let Some(ffmpeg) = rt.ffmpeg.clone() else {
+        if rt.cli.skip_mux {
+            println!(
+                "已保留 {} 个原始分段（未找到 ffmpeg，跳过拼接）: {}",
+                segments.len(),
+                work_dir.display()
+            );
+            return Ok(());
+        }
+        bail!("ffmpeg 不可用");
+    };
     let ts = work_dir.join(format!("{aid}.P{}.{}.ts", page.index, page.cid));
     println!("合并分段...");
     bbdown_mux::concat_segments(&ffmpeg, &segments, &ts).await?;
     for s in &segments {
         std::fs::remove_file(s).ok();
     }
-
     if rt.cli.skip_mux {
+        println!("已保留原始分段拼接: {}", ts.display());
         return Ok(());
     }
 
@@ -1014,13 +1034,24 @@ fn load_credential(explicit: &str, file: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Decide which access token the client should carry. An explicit `-t` always
+/// wins. `bbdown logintv` persists `BBDownTV.data`; that token is only picked up
+/// for TV requests (`-T`), mirroring how the web cookie file only feeds WEB.
+fn resolve_access_token(explicit: &str, use_tv: bool, tv_file_token: &str) -> String {
+    if !explicit.trim().is_empty() {
+        return explicit.trim().to_string();
+    }
+    if use_tv {
+        return tv_file_token.trim().to_string();
+    }
+    String::new()
+}
+
 fn archive_path() -> PathBuf {
     data_dir().join("BBDown.archives")
 }
 
 fn archive_contains(aid: &str) -> bool {
-    static LOADED: AtomicBool = AtomicBool::new(false);
-    let _ = &LOADED;
     std::fs::read_to_string(archive_path())
         .map(|s| s.split('|').any(|x| x == aid))
         .unwrap_or(false)
@@ -1035,5 +1066,72 @@ fn archive_append(aid: &str) {
     {
         let _ = write!(f, "{aid}|");
     }
-    let _ = Ordering::Relaxed;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn access_token_resolution() {
+        assert_eq!(
+            resolve_access_token("explicit", true, "from-file"),
+            "explicit",
+            "explicit -t beats the TV file"
+        );
+        assert_eq!(resolve_access_token("", true, "from-file"), "from-file");
+        assert_eq!(resolve_access_token("", false, "from-file"), "");
+        assert_eq!(resolve_access_token("   ", true, "from-file"), "from-file");
+        assert_eq!(resolve_access_token("", true, ""), "");
+    }
+
+    #[test]
+    fn page_selection() {
+        let info = VInfo {
+            pages: (1..=10)
+                .map(|i| Page {
+                    index: i,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut cli = Cli::try_parse_from(["bbdown", "url"]).unwrap();
+        assert!(select_pages(&cli, &info).is_none());
+        cli.select_page = "ALL".into();
+        assert!(select_pages(&cli, &info).is_none());
+        cli.select_page = "3-5,LAST".into();
+        let sel = select_pages(&cli, &info).unwrap();
+        assert_eq!(sel, vec!["3", "4", "5", "10"]);
+        cli.select_page = "1,3".into();
+        let sel = select_pages(&cli, &info).unwrap();
+        assert_eq!(sel, vec!["1", "3"]);
+        // Reverse ranges expand ascending; items survive trimming.
+        cli.select_page = " 7-5 , 2 ".into();
+        let sel = select_pages(&cli, &info).unwrap();
+        assert_eq!(sel, vec!["5", "6", "7", "2"]);
+        // A malformed range is skipped rather than widening to every page.
+        cli.select_page = "x-y".into();
+        assert!(select_pages(&cli, &info).is_none());
+        cli.select_page = "x-y,4".into();
+        let sel = select_pages(&cli, &info).unwrap();
+        assert_eq!(sel, vec!["4"]);
+    }
+
+    #[test]
+    fn priority_parsing() {
+        assert_eq!(
+            parse_priority("hevc, av1,AVC"),
+            vec![("HEVC".into(), 0), ("AV1".into(), 1), ("AVC".into(), 2)]
+        );
+        assert_eq!(
+            parse_priority("8K 超高清，1080P 高码率"),
+            vec![
+                ("8K 超高清".to_string(), 0),
+                ("1080P 高码率".to_string(), 1)
+            ]
+        );
+        assert!(parse_priority("").is_empty());
+    }
 }

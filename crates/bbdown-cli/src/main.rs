@@ -166,7 +166,7 @@ pub struct Cli {
     #[arg(long = "downloader", default_value = "auto")]
     pub downloader: String,
 
-    /// FluxDown RPC 地址 (默认 http://127.0.0.1:17800/jsonrpc)
+    /// FluxDown 管理 API 地址 (默认 http://127.0.0.1:17800，可带旧版 /jsonrpc 后缀)
     #[arg(long = "fluxdown-url", default_value = "")]
     pub fluxdown_url: String,
 

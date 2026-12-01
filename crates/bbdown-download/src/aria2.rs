@@ -1,33 +1,22 @@
-//! aria2 JSON-RPC client, reused for FluxDown's aria2-compatible endpoint.
+//! aria2 JSON-RPC client.
 //!
-//! FluxDown (`https://github.com/zerx-lab/FluxDown`) exposes `/jsonrpc` on its
-//! local API port and ships a Rust/Tokio engine with adaptive segmentation,
-//! slow-segment rescue, resume and multi-protocol support. Using its HTTP RPC
-//! instead of linking the engine keeps this crate MIT-licensed while still
-//! delegating the heavy lifting to FluxDown (AGPL-3.0).
+//! aria2 is kept as an independent download backend (`--downloader aria2`).
+//! Headers are passed as a structured `header` array over RPC, so cookies never
+//! appear on a command line.
 
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::CONTENT_TYPE;
 use serde_json::{json, Value};
 
 use crate::{progress_bar, validate_request, FetchRequest};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AuthStyle {
-    /// aria2 classic: secret is passed as the first RPC parameter as `token:xxx`.
-    TokenParam,
-    /// FluxDown / modern HTTP APIs: `Authorization: Bearer <token>`.
-    Bearer,
-}
 
 #[derive(Debug, Clone)]
 pub struct Aria2Options {
     pub endpoint: String,
     pub secret: Option<String>,
-    pub auth: AuthStyle,
 }
 
 impl Aria2Options {
@@ -35,16 +24,6 @@ impl Aria2Options {
         Self {
             endpoint: endpoint.into(),
             secret,
-            auth: AuthStyle::TokenParam,
-        }
-    }
-
-    /// FluxDown defaults: `http://127.0.0.1:17800/jsonrpc`.
-    pub fn fluxdown(endpoint: Option<String>, token: Option<String>) -> Self {
-        Self {
-            endpoint: endpoint.unwrap_or_else(|| "http://127.0.0.1:17800/jsonrpc".into()),
-            secret: token,
-            auth: AuthStyle::Bearer,
         }
     }
 }
@@ -70,10 +49,9 @@ impl Aria2Client {
 
     async fn rpc(&self, method: &str, params: Vec<Value>) -> Result<Value> {
         let mut params = params;
+        // aria2 classic: the RPC secret is the first parameter, `token:xxx`.
         if let Some(secret) = &self.opts.secret {
-            if self.opts.auth == AuthStyle::TokenParam {
-                params.insert(0, Value::String(format!("token:{secret}")));
-            }
+            params.insert(0, Value::String(format!("token:{secret}")));
         }
         let id = self
             .next_id
@@ -85,17 +63,11 @@ impl Aria2Client {
             "params": params,
         });
 
-        let mut rb = self
+        let resp = self
             .http
             .post(&self.opts.endpoint)
             .header(CONTENT_TYPE, "application/json")
-            .json(&body);
-        if self.opts.auth == AuthStyle::Bearer {
-            if let Some(secret) = &self.opts.secret {
-                rb = rb.header(AUTHORIZATION, format!("Bearer {secret}"));
-            }
-        }
-        let resp = rb
+            .json(&body)
             .send()
             .await
             .with_context(|| format!("连接下载器失败: {}", self.opts.endpoint))?;
@@ -186,7 +158,6 @@ impl Aria2Client {
         tracing::debug!("RPC 任务已创建: {gid} ({})", req.dest.display());
 
         let bar = progress_bar(req.size, label);
-        let mut last_printed = 0u64;
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let v = self.tell(&gid).await?;
@@ -207,9 +178,6 @@ impl Aria2Client {
                 bar.set_position(completed);
             } else {
                 bar.set_position(completed);
-            }
-            if completed > last_printed {
-                last_printed = completed;
             }
 
             match v["status"].as_str().unwrap_or("") {
@@ -259,6 +227,25 @@ fn truncate(text: &str, max: usize) -> String {
     if text.len() <= max {
         text.to_string()
     } else {
-        format!("{}…", &text[..max])
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &text[..end])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_never_splits_a_char() {
+        // Each '错' is 3 bytes; cutting at byte 7 would be mid-char.
+        let s = "错误错误错误错误".repeat(10);
+        let out = truncate(&s, 7);
+        assert!(out.starts_with("错误"));
+        assert!(out.ends_with('…'));
+        assert_eq!(truncate("short", 10), "short");
     }
 }

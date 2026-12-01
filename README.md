@@ -3,7 +3,7 @@
 BBDown 的 Rust + Tokio 重写版。目标不是逐行翻译 C#，而是把"解析 → 选流 → 下载 → 混流 → 清理"这条链路重新组织成可测试、可替换下载后端、无全局状态的工作区。
 
 - 原实现：`LianXia233/BBDown`（C# / net8.0 / NativeAOT，6594 行）
-- 本实现：Rust 2021 / Tokio / 7369 行（含测试），`clippy -D warnings` 零告警
+- 本实现：Rust 2021 / Tokio / 8039 行（含测试），`clippy -D warnings` 零告警，39 项单测（含本地 Range 服务器与 `serve` 鉴权回归）
 - 审查结论与缺陷清单：见 [REVIEW.md](REVIEW.md)
 
 ## 构建
@@ -41,6 +41,8 @@ bbdown -c "SESSDATA=xxx; bili_jct=yyy; buvid3=zzz" BV17x411w7KC
 
 # 使用 TV 接口（更高画质，需要 access_token）
 bbdown -T -t "<access_token>" BV17x411w7KC
+# 已执行过 `bbdown logintv` 的话，-T 会自动读取 BBDownTV.data，无需再传 -t
+bbdown -T BV17x411w7KC
 
 # APP gRPC 接口（支持杜比/配音轨道；无 token 时通常只有 360P）
 bbdown -A av170001
@@ -98,8 +100,8 @@ bbdown serve --listen 127.0.0.1:23333
 
 ### 内置原生引擎（native）
 
-- Range 分片，`--chunk-size`（默认 16 MiB）与 `--concurrency`（默认 8）直接可控
-- 断点续传：按 `Content-Range` 起点对齐，校验实际写入字节
+- Range 分片，`--chunk-size`（默认 16 MiB）为单个分片的上限，`--concurrency`（默认 8）为并发数；分片数 = max(并发数, ceil(大小 / chunk-size))
+- 断点续传：分片布局记录在 manifest 中，改并发/chunk 后仍能续传；每个 206 响应都校验 `Content-Range` 起点与请求一致，并校验实际写入字节
 - 服务器忽略 Range 返回 200 时，截断临时文件后重写，不会残留旧数据
 - 指数退避重试，失败保留临时文件以便续传
 

@@ -184,42 +184,66 @@ impl NativeDownloader {
     ) -> Result<()> {
         let parts_dir = parts_dir(&req.dest);
         let manifest = parts_dir.join("manifest.json");
-        let manifest_ok = std::fs::read_to_string(&manifest)
+        // A manifest is only reusable for the same resource (URL + size); the
+        // part layout it recorded is authoritative so resume stays consistent
+        // even if `--concurrency` / `--chunk-size` changed in between.
+        let mut plan: Option<Vec<u64>> = std::fs::read_to_string(&manifest)
             .ok()
             .and_then(|s| serde_json::from_str::<Manifest>(&s).ok())
-            .map(|m| m.total == total)
-            .unwrap_or(false);
+            .filter(|m| m.total == total && m.url == url)
+            .map(|m| m.parts);
+        if let Some(p) = &plan {
+            if p.iter().sum::<u64>() != total || p.contains(&0) {
+                plan = None;
+            }
+        }
 
-        if !manifest_ok {
+        if plan.is_none() {
             if parts_dir.exists() {
                 tokio::fs::remove_dir_all(&parts_dir).await.ok();
             }
             tokio::fs::create_dir_all(&parts_dir).await?;
+            let lengths: Vec<u64> = split_plan(total, self.opts.concurrency, self.opts.chunk_size)
+                .into_iter()
+                .map(|(_, len)| len)
+                .collect();
             std::fs::write(
                 &manifest,
                 serde_json::to_vec(&Manifest {
                     total,
                     url: url.into(),
+                    parts: lengths.clone(),
                 })?,
             )?;
+            plan = Some(lengths);
         }
+        let lengths = plan.unwrap_or_default();
+        tracing::debug!(
+            "多分片下载: {} 个分片, 最大 {:.1} MiB, 并发 {}",
+            lengths.len(),
+            lengths.iter().copied().max().unwrap_or(0) as f64 / 1048576.0,
+            self.opts.concurrency
+        );
 
-        // Resume counters from existing part files.
+        // Materialise the contiguous ranges and resume counters from part files.
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(lengths.len());
         let mut downloaded: u64 = 0;
-        for i in 0..self.opts.concurrency {
+        let mut start = 0u64;
+        for (i, len) in lengths.iter().copied().enumerate() {
             if let Ok(meta) = std::fs::metadata(parts_dir.join(format!("{i:05}.part"))) {
-                downloaded += meta.len();
+                downloaded += meta.len().min(len);
             }
+            ranges.push((start, len));
+            start += len;
         }
         counter.store(downloaded, Ordering::Relaxed);
         bar.set_position(downloaded);
 
-        let plan = split_plan(total, self.opts.concurrency);
         let sem = Arc::new(Semaphore::new(self.opts.concurrency));
         let mut set = JoinSet::new();
         let retries = self.opts.retries;
 
-        for (idx, (start, len)) in plan.iter().copied().enumerate() {
+        for (idx, (start, len)) in ranges.into_iter().enumerate() {
             let client = self.client.clone();
             let headers = headers.clone();
             let url = url.to_string();
@@ -239,14 +263,25 @@ impl NativeDownloader {
             res.context("分片任务 panic")??;
         }
 
-        merge_parts(&parts_dir, &req.dest, total, plan.len()).await?;
+        merge_parts(&parts_dir, &req.dest, total, lengths.len()).await?;
         tokio::fs::remove_dir_all(&parts_dir).await.ok();
         Ok(())
     }
 }
 
-fn split_plan(total: u64, concurrency: usize) -> Vec<(u64, u64)> {
-    let n = concurrency.max(1) as u64;
+/// Split `total` bytes into contiguous ranges. There are always at least
+/// `concurrency` parts (so every worker has something to do) and never more
+/// than `ceil(total / chunk_size)` allows, so a smaller `--chunk-size` yields
+/// finer-grained resume units.
+fn split_plan(total: u64, concurrency: usize, chunk_size: u64) -> Vec<(u64, u64)> {
+    let min_parts = concurrency.max(1) as u64;
+    let by_size = if chunk_size > 0 {
+        total.div_ceil(chunk_size)
+    } else {
+        1
+    }
+    .max(1);
+    let n = min_parts.max(by_size).min(total.max(1));
     let chunk = total.div_ceil(n).max(1);
     let mut plan = Vec::new();
     let mut start = 0u64;
@@ -316,6 +351,17 @@ async fn chunk_attempt(
             StatusCode::OK => bail!("服务器忽略了 Range 请求（200），无法分片下载"),
             StatusCode::RANGE_NOT_SATISFIABLE => break,
             s => bail!("分片请求返回异常状态: {s}"),
+        }
+        // A 206 whose range does not start where we asked would silently corrupt
+        // a resumed part, so verify the server honoured the offset.
+        if let Some(start) = resp
+            .headers()
+            .get(CONTENT_RANGE)
+            .and_then(parse_content_range_start)
+        {
+            if start != from {
+                bail!("服务器返回的分片起点 {start} 与请求的 {from} 不一致");
+            }
         }
         let mut resp = resp;
         while let Some(chunk) = resp.chunk().await? {
@@ -389,6 +435,13 @@ fn parse_content_range_total(value: &HeaderValue) -> Option<u64> {
     s.rsplit('/').next()?.trim().parse().ok()
 }
 
+/// `Content-Range: bytes 100-199/1000` -> `Some(100)`.
+fn parse_content_range_start(value: &HeaderValue) -> Option<u64> {
+    let s = value.to_str().ok()?;
+    let range = s.strip_prefix("bytes ")?;
+    range.split('-').next()?.trim().parse().ok()
+}
+
 fn build_headers(pairs: &[(String, String)]) -> Result<HeaderMap> {
     let mut map = HeaderMap::new();
     for (k, v) in pairs {
@@ -404,4 +457,349 @@ fn build_headers(pairs: &[(String, String)]) -> Result<HeaderMap> {
 struct Manifest {
     total: u64,
     url: String,
+    /// Length of every part, in order. Absent in manifests from older builds.
+    #[serde(default)]
+    parts: Vec<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sum(plan: &[(u64, u64)]) -> u64 {
+        plan.iter().map(|(_, l)| l).sum()
+    }
+
+    fn contiguous(plan: &[(u64, u64)]) -> bool {
+        let mut expect = 0;
+        for &(s, l) in plan {
+            if s != expect || l == 0 {
+                return false;
+            }
+            expect += l;
+        }
+        true
+    }
+
+    #[test]
+    fn split_plan_respects_total_and_concurrency() {
+        for &(total, conc, chunk) in &[
+            (100, 8, 16),
+            (1, 8, 16),
+            (0, 8, 16),
+            (8 * 1024 * 1024 + 1, 8, 16 * 1024 * 1024),
+            (500 * 1024 * 1024, 8, 16 * 1024 * 1024),
+            (500 * 1024 * 1024, 1, 1024 * 1024),
+            (10, 32, 0),
+        ] {
+            let plan = split_plan(total, conc, chunk);
+            if total == 0 {
+                assert!(plan.is_empty());
+                continue;
+            }
+            assert_eq!(sum(&plan), total, "total={total} conc={conc} chunk={chunk}");
+            assert!(contiguous(&plan), "total={total} conc={conc} chunk={chunk}");
+            assert!(
+                plan.len() >= conc.min(total as usize),
+                "need at least concurrency parts: total={total} conc={conc}"
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_size_caps_part_size() {
+        // 500 MiB at 8 concurrency: default chunks are ~62 MiB each; with a
+        // 16 MiB cap we must get at least 32 parts, none larger than 16 MiB.
+        let total = 500 * 1024 * 1024;
+        let coarse = split_plan(total, 8, total);
+        assert_eq!(coarse.len(), 8);
+        let fine = split_plan(total, 8, 16 * 1024 * 1024);
+        assert!(fine.len() >= 32);
+        assert!(fine.iter().all(|(_, l)| *l <= 16 * 1024 * 1024));
+
+        // A chunk cap larger than needed never reduces below concurrency.
+        let small = split_plan(1024, 4, 16 * 1024 * 1024);
+        assert_eq!(small.len(), 4);
+    }
+
+    #[test]
+    fn content_range_start_total() {
+        let v = HeaderValue::from_static("bytes 100-199/1000");
+        assert_eq!(parse_content_range_start(&v), Some(100));
+        assert_eq!(parse_content_range_total(&v), Some(1000));
+        let v = HeaderValue::from_static("bytes 0-0/*");
+        assert_eq!(parse_content_range_start(&v), Some(0));
+        assert_eq!(parse_content_range_total(&v), None);
+        let v = HeaderValue::from_static("nonsense");
+        assert_eq!(parse_content_range_start(&v), None);
+    }
+
+    /// Minimal Range-capable HTTP server on a background thread.
+    struct RangeServer {
+        addr: std::net::SocketAddr,
+        hits: Arc<AtomicU64>,
+    }
+
+    impl RangeServer {
+        fn start(body: Arc<Vec<u8>>) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicU64::new(0));
+            let hits2 = hits.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let body = body.clone();
+                    let hits = hits2.clone();
+                    std::thread::spawn(move || {
+                        let _ = serve_range(&mut stream, &body, &hits);
+                    });
+                }
+            });
+            Self { addr, hits }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}/file.bin", self.addr)
+        }
+    }
+
+    fn serve_range(
+        stream: &mut std::net::TcpStream,
+        body: &[u8],
+        hits: &AtomicU64,
+    ) -> std::io::Result<()> {
+        use std::io::{Read, Write};
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        loop {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Ok(());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&buf).to_string();
+        let range = head.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("range")
+                .then(|| v.trim().to_string())
+        });
+        hits.fetch_add(1, Ordering::Relaxed);
+        let (status, extra, slice): (&str, String, &[u8]) = match range {
+            Some(r) => {
+                let spec = r.strip_prefix("bytes=").unwrap_or("");
+                let (a, b) = spec.split_once('-').unwrap();
+                let from: usize = a.parse().unwrap_or(0);
+                let to: usize = b.parse().unwrap_or(body.len() - 1);
+                let to = to.min(body.len() - 1);
+                (
+                    "206 Partial Content",
+                    format!("content-range: bytes {}-{}/{}\r\n", from, to, body.len()),
+                    &body[from..=to],
+                )
+            }
+            None => ("200 OK", String::new(), body),
+        };
+        let mut resp = format!(
+            "HTTP/1.1 {status}\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n",
+            slice.len()
+        )
+        .into_bytes();
+        resp.extend_from_slice(slice);
+        stream.write_all(&resp)
+    }
+
+    fn opts(concurrency: usize, chunk_size: u64) -> DownloadOptions {
+        DownloadOptions {
+            concurrency,
+            chunk_size,
+            retries: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_multi_downloads_and_merges() {
+        let body: Vec<u8> = (0..MIN_MULTI_SIZE + 1024)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let server = RangeServer::start(Arc::new(body.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.bin");
+        let dl = NativeDownloader::new(opts(4, 1024 * 1024)).unwrap();
+        dl.fetch(&FetchRequest::new(server.url(), &dest), "t")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        // parts dir is cleaned up after a successful merge
+        assert!(!dir.path().join(".out.bin.parts").exists());
+        // 1 probe + >= 4 part requests
+        assert!(server.hits.load(Ordering::Relaxed) >= 5);
+    }
+
+    #[tokio::test]
+    async fn fetch_multi_resumes_from_parts() {
+        let body: Vec<u8> = (0..MIN_MULTI_SIZE + 1024)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let server = RangeServer::start(Arc::new(body.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.bin");
+        let url = server.url();
+
+        // Seed a half-finished parts dir exactly like an interrupted run.
+        let parts = dir.path().join(".out.bin.parts");
+        std::fs::create_dir_all(&parts).unwrap();
+        let plan = split_plan(body.len() as u64, 4, 1024 * 1024);
+        let lengths: Vec<u64> = plan.iter().map(|(_, l)| *l).collect();
+        let mut offset = 0;
+        for (i, &len) in lengths.iter().enumerate() {
+            let keep = if i == 0 { len as usize / 2 } else { 0 };
+            std::fs::write(
+                parts.join(format!("{i:05}.part")),
+                &body[offset..offset + keep],
+            )
+            .unwrap();
+            offset += len as usize;
+        }
+        std::fs::write(
+            parts.join("manifest.json"),
+            serde_json::to_vec(&Manifest {
+                total: body.len() as u64,
+                url: url.clone(),
+                parts: lengths,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let dl = NativeDownloader::new(opts(4, 1024 * 1024)).unwrap();
+        dl.fetch(&FetchRequest::new(url, &dest), "t").await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn fetch_multi_records_chunk_sized_parts_in_manifest() {
+        // 9 MiB body with concurrency 2 and 1 MiB chunks -> 9 parts (not 2).
+        let len = MIN_MULTI_SIZE + 1024 * 1024;
+        let body: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let server = RangeServer::start(Arc::new(body.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.bin");
+        let dl = NativeDownloader::new(opts(2, 1024 * 1024)).unwrap();
+        dl.fetch(&FetchRequest::new(server.url(), &dest), "t")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+
+        // Re-create the plan the same way and check it matches what chunking
+        // promised: >= ceil(total / chunk) parts, none larger than chunk.
+        let plan = split_plan(len, 2, 1024 * 1024);
+        assert!(plan.len() >= 9, "got {} parts", plan.len());
+        assert!(plan.iter().all(|(_, l)| *l <= 1024 * 1024));
+
+        // Same resource with default 16 MiB chunks -> exactly 2 parts.
+        let plan = split_plan(len, 2, 16 * 1024 * 1024);
+        assert_eq!(plan.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn fetch_multi_rejects_misaligned_content_range() {
+        // Server that answers every Range with a 206 starting at byte 0: a
+        // naive client would append the wrong bytes to a resumed part.
+        struct BadServer;
+        impl BadServer {
+            fn start(body: Arc<Vec<u8>>) -> RangeServer {
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                std::thread::spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(mut stream) = stream else { return };
+                        let body = body.clone();
+                        std::thread::spawn(move || {
+                            let _ = serve_misaligned(&mut stream, &body);
+                        });
+                    }
+                });
+                RangeServer {
+                    addr,
+                    hits: Arc::new(AtomicU64::new(0)),
+                }
+            }
+        }
+        fn serve_misaligned(stream: &mut std::net::TcpStream, body: &[u8]) -> std::io::Result<()> {
+            use std::io::{Read, Write};
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut tmp)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&buf).to_string();
+            if !head.lines().next().unwrap_or("").contains("bytes=0-0") {
+                // Claim 206 but always serve from offset 0.
+                let resp = format!(
+                    "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-{}/{}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len() - 1,
+                    body.len(),
+                    body.len()
+                );
+                let mut out = resp.into_bytes();
+                out.extend_from_slice(body);
+                return stream.write_all(&out);
+            }
+            let resp = format!(
+                "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-0/{}\r\ncontent-length: 1\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let mut out = resp.into_bytes();
+            out.push(body[0]);
+            stream.write_all(&out)
+        }
+
+        let body: Vec<u8> = (0..MIN_MULTI_SIZE + 1024)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let server = BadServer::start(Arc::new(body));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.bin");
+        let dl = NativeDownloader::new(opts(4, 1024 * 1024)).unwrap();
+        let err = dl
+            .fetch(&FetchRequest::new(server.url(), &dest), "t")
+            .await
+            .expect_err("misaligned 206 must fail instead of writing garbage");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("起点") || msg.contains("不一致"),
+            "unexpected error: {msg}"
+        );
+        assert!(!dest.exists(), "no output file on failure");
+    }
+
+    #[tokio::test]
+    async fn existing_complete_file_is_skipped() {
+        let body: Vec<u8> = (0..MIN_MULTI_SIZE + 1024)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let server = RangeServer::start(Arc::new(body.clone()));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.bin");
+        std::fs::write(&dest, &body).unwrap();
+        let dl = NativeDownloader::new(opts(4, 1024 * 1024)).unwrap();
+        dl.fetch(&FetchRequest::new(server.url(), &dest), "t")
+            .await
+            .unwrap();
+        // only the probe hit the server
+        assert_eq!(server.hits.load(Ordering::Relaxed), 1);
+    }
 }

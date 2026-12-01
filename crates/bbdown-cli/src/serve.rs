@@ -153,11 +153,20 @@ async fn handle(mut stream: TcpStream, state: Arc<State>) -> Result<()> {
             if key == "content-length" {
                 content_length = value.parse().unwrap_or(0);
             } else if key == "authorization" {
-                token_header = value.trim_start_matches("Bearer ").to_string();
+                token_header = value
+                    .strip_prefix("Bearer ")
+                    .or_else(|| value.strip_prefix("bearer "))
+                    .map(str::trim)
+                    .unwrap_or(&value)
+                    .to_string();
             } else if key == "x-bbdown-token" || key == "x-api-token" {
                 token_header = value;
             }
         }
+    }
+    const MAX_BODY: usize = 1024 * 1024;
+    if content_length > MAX_BODY {
+        return respond(&mut stream, 413, "text/plain", "body too large").await;
     }
     let mut body = buf[head_end.min(buf.len())..].to_vec();
     while body.len() < content_length {
@@ -172,16 +181,23 @@ async fn handle(mut stream: TcpStream, state: Arc<State>) -> Result<()> {
     let authorized = constant_time_eq(&token_header, &state.token);
     let route = path.split('?').next().unwrap_or(path);
 
+    // Every task route (read or write) requires the bearer token: task URLs may
+    // carry credential query parameters and `workDir`/paths are user-controlled.
+    let task_route = route == "/add-task"
+        || route == "/get-tasks"
+        || route.starts_with("/get-tasks/")
+        || route.starts_with("/remove-finished");
+    if task_route && !authorized {
+        return respond(
+            &mut stream,
+            401,
+            "application/json",
+            r#"{"error":"unauthorized"}"#,
+        )
+        .await;
+    }
+
     if method == "POST" && route == "/add-task" {
-        if !authorized {
-            return respond(
-                &mut stream,
-                401,
-                "application/json",
-                r#"{"error":"unauthorized"}"#,
-            )
-            .await;
-        }
         let req: TaskRequest = match serde_json::from_slice(&body) {
             Ok(v) => v,
             Err(e) => {
@@ -227,7 +243,7 @@ async fn handle(mut stream: TcpStream, state: Arc<State>) -> Result<()> {
         return respond(&mut stream, 200, "application/json", "{}").await;
     }
 
-    if method == "GET" && route == "/get-tasks" || route == "/get-tasks/" {
+    if method == "GET" && (route == "/get-tasks" || route == "/get-tasks/") {
         let tasks = state.tasks.lock().await.clone();
         let running: Vec<_> = tasks.iter().filter(|t| t.status == "running").collect();
         let finished: Vec<_> = tasks.iter().filter(|t| t.status != "running").collect();
@@ -284,15 +300,6 @@ async fn handle(mut stream: TcpStream, state: Arc<State>) -> Result<()> {
         }
     }
     if method == "GET" && route.starts_with("/remove-finished") {
-        if !authorized {
-            return respond(
-                &mut stream,
-                401,
-                "application/json",
-                r#"{"error":"unauthorized"}"#,
-            )
-            .await;
-        }
         let mut tasks = state.tasks.lock().await;
         let id = route.strip_prefix("/remove-finished/").unwrap_or("");
         if id.is_empty() {
@@ -489,4 +496,184 @@ fn generate_token() -> String {
     (0..32)
         .map(|_| CHARS[rng.gen_range(0..CHARS.len())] as char)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Drive one request through `handle` and return `(status, body)`.
+    async fn request(
+        state: &Arc<State>,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> (u16, serde_json::Value) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let state = state.clone();
+        let handler = tokio::spawn(async move { handle(server, state).await });
+
+        let auth = token
+            .map(|t| format!("authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let raw = format!(
+            "{method} {path} HTTP/1.1\r\nhost: x\r\n{auth}content-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut client = client;
+        client.write_all(raw.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).await.unwrap();
+        handler.await.unwrap().unwrap();
+
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let status: u16 = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b)
+            .unwrap_or("")
+            .to_string();
+        let json = serde_json::from_str(&body).unwrap_or(serde_json::Value::String(body));
+        (status, json)
+    }
+
+    fn state_with(token: &str) -> Arc<State> {
+        Arc::new(State {
+            token: token.to_string(),
+            tasks: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(1),
+            callback: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    #[tokio::test]
+    async fn read_routes_require_token() {
+        let state = state_with("secret");
+        state.tasks.lock().await.push(TaskInfo {
+            id: "1".into(),
+            url: "https://www.bilibili.com/video/BV1xx?p=1&secret=abc".into(),
+            title: String::new(),
+            status: "finished".into(),
+            successful: true,
+            created_at: 0,
+            save_paths: Vec::new(),
+        });
+        for path in [
+            "/get-tasks",
+            "/get-tasks/",
+            "/get-tasks/running",
+            "/get-tasks/finished",
+            "/get-tasks/1",
+        ] {
+            let (status, _) = request(&state, "GET", path, None, "").await;
+            assert_eq!(status, 401, "unauthenticated GET {path}");
+            let (status, _) = request(&state, "GET", path, Some("wrong"), "").await;
+            assert_eq!(status, 401, "wrong-token GET {path}");
+            let (status, _) = request(&state, "GET", path, Some("secret"), "").await;
+            assert_eq!(status, 200, "authorized GET {path}");
+        }
+        // Token also accepted via the alternate header.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let st = state.clone();
+        let handler = tokio::spawn(async move { handle(server, st).await });
+        let mut client = client;
+        client
+            .write_all(b"GET /get-tasks HTTP/1.1\r\nx-bbdown-token: secret\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).await.unwrap();
+        handler.await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 200"));
+    }
+
+    #[tokio::test]
+    async fn write_routes_require_token() {
+        let state = state_with("secret");
+        let (status, _) = request(
+            &state,
+            "POST",
+            "/add-task",
+            None,
+            r#"{"url":"https://www.bilibili.com/video/BV1xx"}"#,
+        )
+        .await;
+        assert_eq!(status, 401);
+        let (status, _) = request(&state, "GET", "/remove-finished", None, "").await;
+        assert_eq!(status, 401);
+        assert!(state.tasks.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn operator_precedence_regression() {
+        // `A && B || C` used to bind as `(A && B) || C`, letting *any* method
+        // reach `/get-tasks/`. Every non-GET on a task route must now be 404.
+        let state = state_with("secret");
+        for method in ["POST", "DELETE", "PUT"] {
+            let (status, _) = request(&state, method, "/get-tasks/", Some("secret"), "").await;
+            assert_eq!(status, 404, "{method} /get-tasks/");
+            let (status, _) = request(&state, method, "/get-tasks", Some("secret"), "").await;
+            assert_eq!(status, 404, "{method} /get-tasks");
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_body_is_rejected_before_allocation() {
+        let state = state_with("secret");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        let st = state.clone();
+        let handler = tokio::spawn(async move { handle(server, st).await });
+        let mut client = client;
+        client
+            .write_all(
+                b"POST /add-task HTTP/1.1\r\nauthorization: Bearer secret\r\ncontent-length: 99999999999\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        client.read_to_end(&mut buf).await.unwrap();
+        handler.await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&buf).starts_with("HTTP/1.1 413"));
+    }
+
+    #[test]
+    fn validate_rejects_traversal() {
+        let mut req = TaskRequest::default();
+        assert!(validate(&req).is_err(), "empty url");
+        req.url = "https://www.bilibili.com/video/BV1xx".into();
+        assert!(validate(&req).is_ok());
+        req.work_dir = "../etc".into();
+        assert!(validate(&req).is_err());
+        req.work_dir = String::new();
+        req.file_pattern = "/etc/passwd".into();
+        assert!(validate(&req).is_err());
+        req.file_pattern = "<videoTitle>".into();
+        assert!(validate(&req).is_ok());
+    }
+
+    #[test]
+    fn listen_address_parsing() {
+        assert!(parse_listen("127.0.0.1:23333").is_ok());
+        assert!(parse_listen("http://0.0.0.0:23333/").is_ok());
+        assert!(parse_listen("not-an-address").is_err());
+    }
 }
