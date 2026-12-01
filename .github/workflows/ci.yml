@@ -49,11 +49,17 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install musl toolchain
+        if: matrix.target != ''
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Add musl target
         if: matrix.target != ''
         run: rustup target add ${{ matrix.target }}
       - name: Build release (musl)
         if: matrix.target != ''
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: cargo build --release --locked -p bbdown-cli --target ${{ matrix.target }}
       - name: Build release
         if: matrix.target == ''
