@@ -43,15 +43,13 @@ jobs:
             artifact: linux-x86_64
           - os: windows-latest
             artifact: windows-x86_64
-          - os: macos-latest
-            artifact: macos-aarch64
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release
         run: cargo build --release --locked -p bbdown-cli
       - name: Upload binary
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: bbdown-${{ matrix.artifact }}
           path: |
