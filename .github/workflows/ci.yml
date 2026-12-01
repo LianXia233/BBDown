@@ -40,20 +40,29 @@ jobs:
         include:
           - os: ubuntu-latest
             artifact: linux-x86_64
+            target: x86_64-unknown-linux-musl
+            bin: target/x86_64-unknown-linux-musl/release/bbdown
           - os: windows-latest
             artifact: windows-x86_64
+            target: ""
+            bin: target/release/bbdown.exe
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
+      - name: Add musl target
+        if: matrix.target != ''
+        run: rustup target add ${{ matrix.target }}
+      - name: Build release (musl)
+        if: matrix.target != ''
+        run: cargo build --release --locked -p bbdown-cli --target ${{ matrix.target }}
       - name: Build release
+        if: matrix.target == ''
         run: cargo build --release --locked -p bbdown-cli
       - name: Upload build artifact
         uses: actions/upload-artifact@v6
         with:
           name: bbdown-${{ matrix.artifact }}
-          path: |
-            target/release/bbdown
-            target/release/bbdown.exe
+          path: ${{ matrix.bin }}
           if-no-files-found: error
 
   release:
