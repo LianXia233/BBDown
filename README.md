@@ -97,6 +97,8 @@ GUI 默认使用**内置 FluxDown 的独立实例模式**（见下文），同�
 | `bbdown-windows-x86_64-gui.exe` | Windows x86_64 | GPUI 桌面端 |
 | `bbdown-windows-x86_64.exe` | Windows x86_64 | 命令行版 |
 | `bbdown-linux-x86_64` | Linux x86_64（musl 静态） | 命令行版 |
+| `bbdown-linux-arm64` | Linux ARM64 / aarch64（musl 静态） | 命令行版，适用于树莓派 4/5、ARM 服务器等 |
+| `bbdown-linux-arm64-a53` | Linux ARM64 Cortex-A53 优化版（musl 静态） | 命令行版，使用 `-C target-cpu=cortex-a53` 编译，适用于瑞芯微、全志、OpenWrt 等 A53 设备 |
 
 ### 方式二：从源码构建
 
@@ -370,7 +372,7 @@ cargo test --workspace --locked
 
 测试覆盖 BV 转换、输入链接解析（含无协议头/分享文案）、WBI 参数、模板渲染、分片续传、FluxDown REST（含独立实例默认值校验）、APP protobuf、HTTP 服务鉴权与路径校验。
 
-GitHub Actions（**仅使用 Node24 原生版 actions**）在 Linux 上运行格式检查、Clippy 与测试；在 Windows 上额外对 `bbdown-gui` 运行 `cargo clippy --all-targets -- -D warnings` 并构建 `bbdown-gui.exe`，随 Release 一起发布为 `bbdown-windows-x86_64-gui.exe`。Linux 上 `bbdown-gui` 编译为占位程序，不影响工作区测试。
+GitHub Actions（**仅使用 Node24 原生版 actions**）在 Linux 上运行格式检查、Clippy 与测试，并交叉编译三个 musl 静态 Linux 目标：`x86_64`、`aarch64`（通过 zigbuild）与 `aarch64` Cortex-A53 优化版；在 Windows 上额外对 `bbdown-gui` 运行 `cargo clippy --all-targets -- -D warnings` 并构建 `bbdown-gui.exe`。所有产物统一随 `latest` Release 发布，发布采用覆盖上传（`gh release upload --clobber`），更新期间旧资产链接保持可用。Linux 上 `bbdown-gui` 编译为占位程序，不影响工作区测试。
 
 ## 🙏 致谢与许可
 

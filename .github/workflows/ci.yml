@@ -42,35 +42,69 @@ jobs:
             artifact: linux-x86_64
             target: x86_64-unknown-linux-musl
             bin: target/x86_64-unknown-linux-musl/release/bbdown
+            toolchain: musl
+          - os: ubuntu-latest
+            artifact: linux-arm64
+            target: aarch64-unknown-linux-musl
+            bin: target/aarch64-unknown-linux-musl/release/bbdown
+            toolchain: zig
+            rustflags: ""
+          - os: ubuntu-latest
+            artifact: linux-arm64-a53
+            target: aarch64-unknown-linux-musl
+            bin: target/aarch64-unknown-linux-musl/release/bbdown
+            toolchain: zig
+            rustflags: "-C target-cpu=cortex-a53"
           - os: windows-latest
             artifact: windows-x86_64
             target: ""
             bin: target/release/bbdown.exe
+            toolchain: msvc
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - name: Install musl toolchain
-        if: matrix.target != ''
+        if: matrix.toolchain == 'musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Add musl target
+      - name: Install zig cross toolchain
+        if: matrix.toolchain == 'zig'
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user --upgrade ziglang cargo-zigbuild
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          ZIG_DIR="$(python3 -c 'import os, ziglang; print(os.path.dirname(ziglang.__file__))')"
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+          "$ZIG_DIR/zig" version
+          test -x "$HOME/.local/bin/cargo-zigbuild"
+      - name: Add target
         if: matrix.target != ''
         run: rustup target add ${{ matrix.target }}
       - name: Build release (musl)
-        if: matrix.target != ''
+        if: matrix.toolchain == 'musl'
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
         run: cargo build --release --locked -p bbdown-cli --target ${{ matrix.target }}
+      - name: Build release (aarch64, zigbuild)
+        if: matrix.toolchain == 'zig'
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          set -euo pipefail
+          cargo zigbuild --release --locked -p bbdown-cli --target ${{ matrix.target }}
+          file "${{ matrix.bin }}"
+          file "${{ matrix.bin }}" | grep -q "ARM aarch64"
+          ls -lh "${{ matrix.bin }}"
       - name: Build release
-        if: matrix.target == ''
+        if: matrix.toolchain == 'msvc'
         run: cargo build --release --locked -p bbdown-cli
       - name: Clippy (GUI, Windows)
-        if: matrix.target == ''
+        if: matrix.toolchain == 'msvc'
         run: cargo clippy --locked -p bbdown-gui --all-targets -- -D warnings
       - name: Build release (GPUI GUI, Windows)
-        if: matrix.target == ''
+        if: matrix.toolchain == 'msvc'
         run: cargo build --release --locked -p bbdown-gui
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
@@ -79,7 +113,7 @@ jobs:
           path: ${{ matrix.bin }}
           if-no-files-found: error
       - name: Upload GUI artifact
-        if: matrix.target == ''
+        if: matrix.toolchain == 'msvc'
         uses: actions/upload-artifact@v7
         with:
           name: bbdown-windows-x86_64-gui
@@ -93,8 +127,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
         with:
           pattern: bbdown-*
           path: dist
@@ -103,34 +137,32 @@ jobs:
           set -euo pipefail
           mkdir -p release
           cp dist/bbdown-linux-x86_64/bbdown release/bbdown-linux-x86_64
+          cp dist/bbdown-linux-arm64/bbdown release/bbdown-linux-arm64
+          cp dist/bbdown-linux-arm64-a53/bbdown release/bbdown-linux-arm64-a53
           cp dist/bbdown-windows-x86_64/bbdown.exe release/bbdown-windows-x86_64.exe
           cp dist/bbdown-windows-x86_64-gui/bbdown-gui.exe release/bbdown-windows-x86_64-gui.exe
-          chmod +x release/bbdown-linux-x86_64
-      - name: Delete previous releases and tags
+          chmod +x release/bbdown-linux-*
+          ls -lh release
+      - name: Publish latest release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          while read -r tag; do
-            [ -n "$tag" ] || continue
-            gh release delete "$tag" --yes --cleanup-tag || true
-          done < <(gh release list --limit 1000 --json tagName --jq '.[].tagName')
-          while read -r tag; do
-            [ -n "$tag" ] || continue
-            git push origin ":refs/tags/$tag" || true
-          done < <(git ls-remote --tags --refs origin | awk '{print $2}' | sed 's|refs/tags/||')
-      - name: Create latest release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          gh release create latest release/* \
-            --target "$GITHUB_SHA" \
-            --title "Latest build" \
-            --notes "BBDown 最新构建
+          NOTES="BBDown 最新构建
 
-          - Linux x86_64: \`bbdown-linux-x86_64\`
+          - Linux x86_64 (musl 静态): \`bbdown-linux-x86_64\`
+          - Linux ARM64 / aarch64 (musl 静态): \`bbdown-linux-arm64\`
+          - Linux ARM64 Cortex-A53 优化版 (musl 静态): \`bbdown-linux-arm64-a53\`
           - Windows x86_64: \`bbdown-windows-x86_64.exe\`
           - Windows x86_64 桌面端（GPUI GUI，内置隔离 FluxDown）: \`bbdown-windows-x86_64-gui.exe\`
 
           提交: \`$GITHUB_SHA\`"
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest release/* --clobber
+            gh release edit latest --title "Latest build" --notes "$NOTES"
+          else
+            gh release create latest release/* \
+              --target "$GITHUB_SHA" \
+              --title "Latest build" \
+              --notes "$NOTES"
+          fi
