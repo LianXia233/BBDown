@@ -1,6 +1,6 @@
 //! Bilibili API client: input resolution, metadata, playurl and auxiliary data.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -16,6 +16,28 @@ use crate::{bv, id, wbi};
 
 const TV_APPKEY: &str = "4409e2ce8ffd12b8";
 const TV_SECRET: &str = "59b43e04ad6965f34319062b478f83dd";
+
+// Compile regular expressions once: `resolve`, `parse_tracks` and the CDN URL
+// helpers run on every job (and per track), so rebuilding them each time is
+// pure waste.
+static RE_AV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"av(\d+)").unwrap());
+static RE_BV: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[Bb][Vv]1[0-9A-Za-z]{9}").unwrap());
+static RE_CHEESE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/cheese/(ep|ss)(\d+)").unwrap());
+static RE_EP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/ep(\d+)").unwrap());
+static RE_SS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/ss(\d+)").unwrap());
+static RE_EP_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"ep_id=(\d+)").unwrap());
+static RE_MD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"bangumi/media/(md\d+)").unwrap());
+static RE_SPACE_MID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"space\.bilibili\.com/(\d+)").unwrap());
+static RE_EPLIST: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""epList":\[\{"id":(\d+)"#).unwrap());
+static RE_REDIRECT_EP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"ep(\d+)").unwrap());
+static RE_PLAYINFO: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"window\.__playinfo__=([\s\S]*?)</script>").unwrap());
+static RE_INTERACTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<interaction>([\s\S]*?)</interaction>").unwrap());
+/// Host with an explicit port, e.g. `://upos-hz-mirrorakam.akamaized.net:443/`.
+pub static RE_HOST_PORT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"://[^/]*:\d+/").unwrap());
 
 /// What the user asked for, after network resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +86,13 @@ impl Default for PlayOptions {
             encoding: String::new(),
         }
     }
+}
+
+/// Auxiliary per-page data returned by `x/player/wbi/v2`.
+#[derive(Debug, Clone, Default)]
+pub struct PlayerExtras {
+    pub points: Vec<ViewPoint>,
+    pub subtitles: Vec<Subtitle>,
 }
 
 #[derive(Clone)]
@@ -133,23 +162,28 @@ impl BiliClient {
         *fetched = true;
         drop(fetched);
         let url = "https://api.bilibili.com/x/frontend/finger/spi";
-        let Ok(resp) = self
+        let mut ok = false;
+        if let Ok(resp) = self
             .http
             .get(url)
             .header(USER_AGENT, &self.user_agent)
             .send()
             .await
-        else {
-            return;
-        };
-        let Ok(v) = resp.json::<Value>().await else {
-            return;
-        };
-        if let (Some(b3), Some(b4)) = (
-            v.pointer("/data/b_3").and_then(Value::as_str),
-            v.pointer("/data/b_4").and_then(Value::as_str),
-        ) {
-            *self.buvid.lock().await = Some(format!("buvid3={b3}; buvid4={b4}"));
+        {
+            if let Ok(v) = resp.json::<Value>().await {
+                if let (Some(b3), Some(b4)) = (
+                    v.pointer("/data/b_3").and_then(Value::as_str),
+                    v.pointer("/data/b_4").and_then(Value::as_str),
+                ) {
+                    *self.buvid.lock().await = Some(format!("buvid3={b3}; buvid4={b4}"));
+                    ok = true;
+                }
+            }
+        }
+        if !ok {
+            // Allow the next request to retry instead of permanently giving up
+            // on a transient network failure.
+            *self.buvid_fetched.lock().await = false;
         }
     }
 
@@ -265,16 +299,16 @@ impl BiliClient {
         }
 
         if url.contains("/video/av") || url.contains("av_id=") {
-            if let Some(cap) = Regex::new(r"av(\d+)")?.captures(&url) {
+            if let Some(cap) = RE_AV.captures(&url) {
                 return self.fix_avid(cap[1].parse()?).await;
             }
         }
-        if let Some(cap) = Regex::new(r"[Bb][Vv]1[0-9A-Za-z]{9}")?.find(&url) {
+        if let Some(cap) = RE_BV.find(&url) {
             let a = bv::decode(cap.as_str()).ok_or_else(|| anyhow!("无法解析 BV 号"))?;
             return self.fix_avid(a).await;
         }
         if url.contains("/cheese/") {
-            if let Some(cap) = Regex::new(r"/cheese/(ep|ss)(\d+)")?.captures(&url) {
+            if let Some(cap) = RE_CHEESE.captures(&url) {
                 return if &cap[1] == "ep" {
                     Ok(Ref::CheeseEp(cap[2].to_string()))
                 } else {
@@ -282,16 +316,16 @@ impl BiliClient {
                 };
             }
         }
-        if let Some(cap) = Regex::new(r"/ep(\d+)")?.captures(&url) {
+        if let Some(cap) = RE_EP.captures(&url) {
             return Ok(Ref::Ep(cap[1].to_string()));
         }
-        if let Some(cap) = Regex::new(r"/ss(\d+)")?.captures(&url) {
+        if let Some(cap) = RE_SS.captures(&url) {
             return self.ep_from_bangumi_ss(&cap[1]).await;
         }
-        if let Some(cap) = Regex::new(r"ep_id=(\d+)")?.captures(&url) {
+        if let Some(cap) = RE_EP_ID.captures(&url) {
             return Ok(Ref::Ep(cap[1].to_string()));
         }
-        if let Some(cap) = Regex::new(r"bangumi/media/(md\d+)")?.captures(&url) {
+        if let Some(cap) = RE_MD.captures(&url) {
             return self.ep_from_media_id(&cap[1][2..]).await;
         }
         if url.contains("/medialist/") {
@@ -316,9 +350,7 @@ impl BiliClient {
             }
         }
         if url.contains("space.bilibili.com") {
-            let mid = Regex::new(r"space\.bilibili\.com/(\d+)")?
-                .captures(&url)
-                .map(|c| c[1].to_string());
+            let mid = RE_SPACE_MID.captures(&url).map(|c| c[1].to_string());
             if let Some(mid) = mid {
                 if url.contains("/lists/") {
                     let path = url.split(['?', '#']).next().unwrap_or(&url);
@@ -347,7 +379,7 @@ impl BiliClient {
 
         // Fallback: scrape `__INITIAL_STATE__` for the first episode id.
         let html = self.get_text(&url).await?;
-        if let Some(cap) = Regex::new(r#""epList":\[\{"id":(\d+)"#)?.captures(&html) {
+        if let Some(cap) = RE_EPLIST.captures(&html) {
             return Ok(Ref::Ep(cap[1].to_string()));
         }
         bail!("无法识别的链接: {url}")
@@ -365,7 +397,7 @@ impl BiliClient {
             .await;
         if let Ok(resp) = resp {
             let final_url = resp.url().to_string();
-            if let Some(cap) = Regex::new(r"/ep(\d+)")?.captures(&final_url) {
+            if let Some(cap) = RE_REDIRECT_EP.captures(&final_url) {
                 return Ok(Ref::Ep(cap[1].to_string()));
             }
         }
@@ -841,7 +873,7 @@ impl BiliClient {
         if let Some(redirect) = data.get("redirect_url").and_then(Value::as_str) {
             if redirect.contains("bangumi") {
                 is_bangumi = true;
-                if let Some(cap) = Regex::new(r"ep(\d+)")?.captures(redirect) {
+                if let Some(cap) = RE_REDIRECT_EP.captures(redirect) {
                     if pages.len() == 1 {
                         for p in &mut pages {
                             p.epid = cap[1].to_string();
@@ -887,7 +919,7 @@ impl BiliClient {
         }
         let url = format!("https://api.bilibili.com/x/player.so?bvid={bvid}&id=cid:{cid}");
         let xml = self.get_text(&url).await?;
-        let graph = Regex::new(r"<interaction>([\s\S]*?)</interaction>")?
+        let graph = RE_INTERACTION
             .captures(&xml)
             .and_then(|c| serde_json::from_str::<Value>(&c[1]).ok())
             .and_then(|v| v.get("graph_version").and_then(as_str_opt));
@@ -1305,8 +1337,7 @@ impl BiliClient {
     async fn playurl_from_webpage(&self, ep: &str) -> Result<Value> {
         let url = format!("https://www.bilibili.com/bangumi/play/ep{ep}");
         let html = self.get_text(&url).await?;
-        let re = Regex::new(r"window\.__playinfo__=([\s\S]*?)</script>")?;
-        let cap = re
+        let cap = RE_PLAYINFO
             .captures(&html)
             .ok_or_else(|| anyhow!("网页中没有找到播放信息"))?;
         let json = serde_json::from_str::<Value>(cap[1].trim_end_matches(';'))
@@ -1316,12 +1347,16 @@ impl BiliClient {
 
     // ------------------------------------------------------------- auxiliaries
 
-    pub async fn fetch_points(&self, aid: &str, cid: &str) -> Vec<ViewPoint> {
+    /// Chapters and subtitles come from the same `x/player/wbi/v2` response,
+    /// so fetch them in one request instead of hitting the endpoint twice per
+    /// page.
+    pub async fn fetch_player_extras(&self, aid: &str, cid: &str) -> PlayerExtras {
         let url = format!("https://api.bilibili.com/x/player/wbi/v2?cid={cid}&aid={aid}");
         let Ok(v) = self.get_json(&url).await else {
-            return Vec::new();
+            return PlayerExtras::default();
         };
-        v.pointer("/data/view_points")
+        let points = v
+            .pointer("/data/view_points")
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
@@ -1334,15 +1369,8 @@ impl BiliClient {
                     })
                     .collect()
             })
-            .unwrap_or_default()
-    }
-
-    pub async fn fetch_subtitles(&self, aid: &str, cid: &str) -> Vec<Subtitle> {
-        let url = format!("https://api.bilibili.com/x/player/wbi/v2?cid={cid}&aid={aid}");
-        let Ok(v) = self.get_json(&url).await else {
-            return Vec::new();
-        };
-        let mut subs: Vec<Subtitle> = v
+            .unwrap_or_default();
+        let mut subtitles: Vec<Subtitle> = v
             .pointer("/data/subtitle/subtitles")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -1364,8 +1392,16 @@ impl BiliClient {
                     .collect()
             })
             .unwrap_or_default();
-        subs.retain(|s| !s.url.is_empty());
-        subs
+        subtitles.retain(|s| !s.url.is_empty());
+        PlayerExtras { points, subtitles }
+    }
+
+    pub async fn fetch_points(&self, aid: &str, cid: &str) -> Vec<ViewPoint> {
+        self.fetch_player_extras(aid, cid).await.points
+    }
+
+    pub async fn fetch_subtitles(&self, aid: &str, cid: &str) -> Vec<Subtitle> {
+        self.fetch_player_extras(aid, cid).await.subtitles
     }
 
     pub async fn danmaku_xml(&self, cid: &str) -> Result<String> {
@@ -1656,10 +1692,9 @@ fn extract_urls(node: &Value) -> (String, Vec<String>) {
 
 /// Prefer the first URL without an explicit port (skips PCDN endpoints).
 fn pick_url(base: String, backups: &[String]) -> String {
-    let re = Regex::new(r"://[^/]*:\d+/").expect("static regex");
     let all: Vec<&String> = std::iter::once(&base).chain(backups.iter()).collect();
     all.iter()
-        .find(|u| !u.is_empty() && !re.is_match(u))
+        .find(|u| !u.is_empty() && !RE_HOST_PORT.is_match(u))
         .map(|u| u.to_string())
         .unwrap_or(base)
 }

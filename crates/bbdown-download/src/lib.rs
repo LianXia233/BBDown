@@ -2,6 +2,7 @@
 //! official management API.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -14,8 +15,11 @@ pub use aria2::{Aria2Client, Aria2Options};
 pub use fluxdown::{FluxDownClient, FluxDownOptions};
 pub use native::NativeDownloader;
 
+/// Called with `(downloaded_bytes, total_bytes)` whenever progress advances.
+pub type ProgressCallback = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
+
 /// A single stream to fetch.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct FetchRequest {
     pub url: String,
     pub dest: PathBuf,
@@ -25,6 +29,22 @@ pub struct FetchRequest {
     pub size: Option<u64>,
     /// Rewrite `https:` to `http:` for flaky CDNs (upstream default).
     pub force_http: bool,
+    /// Optional progress sink. When set, terminal progress bars are hidden and
+    /// the host UI (e.g. the GPUI desktop app) renders progress itself.
+    pub progress: Option<ProgressCallback>,
+}
+
+impl std::fmt::Debug for FetchRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FetchRequest")
+            .field("url", &self.url)
+            .field("dest", &self.dest)
+            .field("headers", &self.headers)
+            .field("size", &self.size)
+            .field("force_http", &self.force_http)
+            .field("progress", &self.progress.is_some())
+            .finish()
+    }
 }
 
 impl FetchRequest {
@@ -35,7 +55,13 @@ impl FetchRequest {
             headers: Vec::new(),
             size: None,
             force_http: false,
+            progress: None,
         }
+    }
+
+    pub fn with_progress(mut self, cb: impl Fn(u64, Option<u64>) + Send + Sync + 'static) -> Self {
+        self.progress = Some(Arc::new(cb));
+        self
     }
 
     pub fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
@@ -85,6 +111,7 @@ pub struct Downloader {
     aria2: Option<Aria2Client>,
     fluxdown: Option<FluxDownClient>,
     backend: Backend,
+    resolved: tokio::sync::OnceCell<Backend>,
 }
 
 impl Downloader {
@@ -99,27 +126,34 @@ impl Downloader {
             aria2: aria2.map(Aria2Client::new).transpose()?,
             fluxdown: fluxdown.map(FluxDownClient::new).transpose()?,
             backend,
+            resolved: tokio::sync::OnceCell::new(),
         })
     }
 
-    /// Which backend will actually be used, resolving `Auto`.
+    /// Which backend will actually be used, resolving `Auto` once. Repeated
+    /// probes (every track and page would otherwise ping again) are avoided.
     pub async fn resolve_backend(&self) -> Backend {
-        match self.backend {
-            Backend::Auto => {
-                if let Some(f) = &self.fluxdown {
-                    if f.ensure_running().await.is_ok() {
-                        return Backend::FluxDown;
+        *self
+            .resolved
+            .get_or_init(|| async {
+                match self.backend {
+                    Backend::Auto => {
+                        if let Some(f) = &self.fluxdown {
+                            if f.ensure_running().await.is_ok() {
+                                return Backend::FluxDown;
+                            }
+                        }
+                        if let Some(a) = &self.aria2 {
+                            if a.ping().await.is_ok() {
+                                return Backend::Aria2;
+                            }
+                        }
+                        Backend::Native
                     }
+                    other => other,
                 }
-                if let Some(a) = &self.aria2 {
-                    if a.ping().await.is_ok() {
-                        return Backend::Aria2;
-                    }
-                }
-                Backend::Native
-            }
-            other => other,
-        }
+            })
+            .await
     }
 
     pub async fn shutdown(&self) {
@@ -160,6 +194,15 @@ pub fn prepare_dest(dest: &Path) -> Result<()> {
 }
 
 pub fn progress_bar(total: Option<u64>, label: &str) -> ProgressBar {
+    progress_bar_with(total, label, false)
+}
+
+/// When `hidden` is true (the host supplies its own progress sink), return a
+/// no-op bar so terminal UIs and GUIs share the same download code.
+pub fn progress_bar_with(total: Option<u64>, label: &str, hidden: bool) -> ProgressBar {
+    if hidden {
+        return ProgressBar::hidden();
+    }
     let bar = match total {
         Some(n) if n > 0 => ProgressBar::new(n),
         _ => ProgressBar::new_spinner(),

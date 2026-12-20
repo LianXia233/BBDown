@@ -11,7 +11,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use reqwest::header::CONTENT_TYPE;
 use serde_json::{json, Value};
 
-use crate::{progress_bar, validate_request, FetchRequest};
+use crate::{progress_bar_with, validate_request, FetchRequest};
 
 #[derive(Debug, Clone)]
 pub struct Aria2Options {
@@ -157,9 +157,9 @@ impl Aria2Client {
         let gid = self.add_uri(req).await?;
         tracing::debug!("RPC 任务已创建: {gid} ({})", req.dest.display());
 
-        let bar = progress_bar(req.size, label);
+        let bar = progress_bar_with(req.size, label, req.progress.is_some());
         loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
             let v = self.tell(&gid).await?;
             let completed: u64 = v["completedLength"]
                 .as_str()
@@ -178,6 +178,9 @@ impl Aria2Client {
                 bar.set_position(completed);
             } else {
                 bar.set_position(completed);
+            }
+            if let Some(cb) = &req.progress {
+                cb(completed, (total > 0).then_some(total).or(req.size));
             }
 
             match v["status"].as_str().unwrap_or("") {

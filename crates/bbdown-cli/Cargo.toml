@@ -9,9 +9,7 @@ name = "bbdown"
 path = "src/main.rs"
 
 [dependencies]
-bbdown-core = { path = "../bbdown-core" }
-bbdown-download = { path = "../bbdown-download" }
-bbdown-mux = { path = "../bbdown-mux" }
+bbdown-engine = { path = "../bbdown-engine" }
 anyhow.workspace = true
 serde.workspace = true
 reqwest.workspace = true
@@ -20,10 +18,8 @@ clap.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-indicatif.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
-regex.workspace = true
 qrcode.workspace = true
 png.workspace = true
 md-5.workspace = true

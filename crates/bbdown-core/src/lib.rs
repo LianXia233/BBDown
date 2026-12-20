@@ -10,5 +10,5 @@ pub mod subtitle;
 pub mod util;
 pub mod wbi;
 
-pub use api::{parse_tracks, BiliClient, PlayOptions, Ref};
+pub use api::{parse_tracks, BiliClient, PlayOptions, PlayerExtras, Ref};
 pub use model::*;

@@ -138,18 +138,14 @@ name = "bbdown-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bbdown-core",
- "bbdown-download",
- "bbdown-mux",
+ "bbdown-engine",
  "chrono",
  "clap",
  "hex",
- "indicatif",
  "md-5",
  "png",
  "qrcode",
  "rand 0.8.8",
- "regex",
  "reqwest",
  "serde",
  "serde_json",
@@ -199,6 +195,24 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "bbdown-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bbdown-core",
+ "bbdown-download",
+ "bbdown-mux",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "urlencoding",
 ]
 
 [[package]]

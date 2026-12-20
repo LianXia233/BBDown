@@ -186,6 +186,11 @@ pub struct Cli {
     #[arg(long = "fluxdown-autostart")]
     pub fluxdown_autostart: bool,
 
+    /// 强制内置 FluxDown 以独立实例运行：自动分配回环端口、独立数据目录与临时令牌，
+    /// 不复用也不会干扰用户单独运行的 FluxDown
+    #[arg(long = "fluxdown-isolated")]
+    pub fluxdown_isolated: bool,
+
     /// aria2 RPC 地址
     #[arg(long = "aria2-url", default_value = "http://127.0.0.1:6800/jsonrpc")]
     pub aria2_url: String,

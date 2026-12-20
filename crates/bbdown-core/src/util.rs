@@ -157,6 +157,16 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
     } else {
         name.to_string()
     };
+    // Prefer a binary shipped next to our own executable (important for the
+    // Windows GUI, where the working directory is arbitrary).
+    if let Ok(current) = std::env::current_exe() {
+        if let Some(dir) = current.parent() {
+            let p = dir.join(&exe);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
     let local = std::env::current_dir().ok().map(|d| d.join(&exe));
     if let Some(p) = local {
         if p.is_file() {

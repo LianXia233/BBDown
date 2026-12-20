@@ -14,7 +14,7 @@ use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::{progress_bar, validate_request, DownloadOptions, FetchRequest};
+use crate::{progress_bar_with, validate_request, DownloadOptions, FetchRequest, ProgressCallback};
 
 const MIN_MULTI_SIZE: u64 = 8 * 1024 * 1024;
 
@@ -55,14 +55,23 @@ impl NativeDownloader {
             }
         }
 
-        let bar = progress_bar(total, label);
+        let bar = progress_bar_with(total, label, req.progress.is_some());
         let counter = Arc::new(AtomicU64::new(0));
+        let progress = req.progress.clone();
 
         let result = if probe.ranges && total.map(|t| t > MIN_MULTI_SIZE).unwrap_or(false) {
-            self.fetch_multi(&url, &headers, req, total.unwrap(), &bar, &counter)
-                .await
+            self.fetch_multi(
+                &url,
+                &headers,
+                req,
+                total.unwrap(),
+                &bar,
+                &counter,
+                progress,
+            )
+            .await
         } else {
-            self.fetch_single(&url, &headers, req, total, &bar, &counter)
+            self.fetch_single(&url, &headers, req, total, &bar, &counter, progress)
                 .await
         };
 
@@ -114,6 +123,7 @@ impl NativeDownloader {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_single(
         &self,
         url: &str,
@@ -122,6 +132,7 @@ impl NativeDownloader {
         total: Option<u64>,
         bar: &indicatif::ProgressBar,
         counter: &AtomicU64,
+        progress: Option<ProgressCallback>,
     ) -> Result<()> {
         let tmp = tmp_path(&req.dest);
         let mut last_err: Option<anyhow::Error> = None;
@@ -129,7 +140,10 @@ impl NativeDownloader {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_secs(1 << attempt.min(5))).await;
             }
-            match self.single_attempt(url, headers, &tmp, bar, counter).await {
+            match self
+                .single_attempt(url, headers, &tmp, bar, counter, total, progress.as_ref())
+                .await
+            {
                 Ok(()) => {
                     verify_size(&tmp, total)?;
                     tokio::fs::rename(&tmp, &req.dest)
@@ -146,6 +160,7 @@ impl NativeDownloader {
         Err(last_err.unwrap_or_else(|| anyhow!("下载失败")))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn single_attempt(
         &self,
         url: &str,
@@ -153,26 +168,45 @@ impl NativeDownloader {
         tmp: &Path,
         bar: &indicatif::ProgressBar,
         counter: &AtomicU64,
+        total: Option<u64>,
+        progress: Option<&ProgressCallback>,
     ) -> Result<()> {
         // Truncate: a non-range server must restart from byte 0.
         let mut file = File::create(tmp).await?;
         counter.store(0, Ordering::Relaxed);
+        bar.set_position(0);
+        if let Some(cb) = progress {
+            cb(0, total);
+        }
         let resp = self.client.get(url).headers(headers.clone()).send().await?;
         if !resp.status().is_success() {
             bail!("下载请求失败: {}", resp.status());
         }
         let mut resp = resp;
         let mut written = 0u64;
+        let mut last_report = std::time::Instant::now();
         while let Some(chunk) = resp.chunk().await? {
             file.write_all(&chunk).await?;
             written += chunk.len() as u64;
             counter.store(written, Ordering::Relaxed);
             bar.set_position(written);
+            if let Some(cb) = progress {
+                // Throttle UI callbacks to ~10 Hz; the final value is always
+                // reported below.
+                if last_report.elapsed() >= Duration::from_millis(100) {
+                    cb(written, total);
+                    last_report = std::time::Instant::now();
+                }
+            }
         }
         file.flush().await?;
+        if let Some(cb) = progress {
+            cb(written, total);
+        }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_multi(
         &self,
         url: &str,
@@ -181,6 +215,7 @@ impl NativeDownloader {
         total: u64,
         bar: &indicatif::ProgressBar,
         counter: &Arc<AtomicU64>,
+        progress: Option<ProgressCallback>,
     ) -> Result<()> {
         let parts_dir = parts_dir(&req.dest);
         let manifest = parts_dir.join("manifest.json");
@@ -230,7 +265,16 @@ impl NativeDownloader {
         let mut downloaded: u64 = 0;
         let mut start = 0u64;
         for (i, len) in lengths.iter().copied().enumerate() {
-            if let Ok(meta) = std::fs::metadata(parts_dir.join(format!("{i:05}.part"))) {
+            let part = parts_dir.join(format!("{i:05}.part"));
+            if let Ok(meta) = std::fs::metadata(&part) {
+                // A part longer than its planned range (e.g. from a previous
+                // crashed run or a tampered file) would corrupt the merged
+                // output, so trim it back to the expected length.
+                if meta.len() > len {
+                    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&part) {
+                        let _ = f.set_len(len);
+                    }
+                }
                 downloaded += meta.len().min(len);
             }
             ranges.push((start, len));
@@ -238,6 +282,9 @@ impl NativeDownloader {
         }
         counter.store(downloaded, Ordering::Relaxed);
         bar.set_position(downloaded);
+        if let Some(cb) = &progress {
+            cb(downloaded, Some(total));
+        }
 
         let sem = Arc::new(Semaphore::new(self.opts.concurrency));
         let mut set = JoinSet::new();
@@ -250,10 +297,13 @@ impl NativeDownloader {
             let part = parts_dir.join(format!("{idx:05}.part"));
             let counter = counter.clone();
             let sem = sem.clone();
+            let progress = progress.clone();
+            let bar = bar.clone();
             set.spawn(async move {
                 let _permit = sem.acquire().await?;
                 download_chunk(
-                    &client, &url, &headers, &part, start, len, &counter, retries,
+                    &client, &url, &headers, &part, start, len, &counter, retries, progress, bar,
+                    total,
                 )
                 .await
             });
@@ -303,13 +353,20 @@ async fn download_chunk(
     len: u64,
     counter: &Arc<AtomicU64>,
     retries: u32,
+    progress: Option<ProgressCallback>,
+    bar: indicatif::ProgressBar,
+    total: u64,
 ) -> Result<()> {
     let mut last_err = None;
     for attempt in 0..=retries {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(1 << attempt.min(5))).await;
         }
-        match chunk_attempt(client, url, headers, part, start, len, counter).await {
+        match chunk_attempt(
+            client, url, headers, part, start, len, counter, &progress, &bar, total,
+        )
+        .await
+        {
             Ok(()) => return Ok(()),
             Err(e) => {
                 tracing::warn!("分片 {start}+{len} 第 {} 次失败: {e}", attempt + 1);
@@ -320,6 +377,7 @@ async fn download_chunk(
     Err(last_err.unwrap_or_else(|| anyhow!("分片下载失败")))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn chunk_attempt(
     client: &reqwest::Client,
     url: &str,
@@ -328,8 +386,18 @@ async fn chunk_attempt(
     start: u64,
     len: u64,
     counter: &AtomicU64,
+    progress: &Option<ProgressCallback>,
+    bar: &indicatif::ProgressBar,
+    total: u64,
 ) -> Result<()> {
-    let done = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    let mut done = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    if done > len {
+        // Defensive: never append past the part's planned end.
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(part) {
+            let _ = f.set_len(len);
+        }
+        done = len;
+    }
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -368,8 +436,11 @@ async fn chunk_attempt(
             let allowed = ((len - offset) as usize).min(chunk.len());
             file.write_all(&chunk[..allowed]).await?;
             offset += allowed as u64;
-            let prev = counter.fetch_add(allowed as u64, Ordering::Relaxed);
-            let _ = prev;
+            let pos = counter.fetch_add(allowed as u64, Ordering::Relaxed) + allowed as u64;
+            bar.set_position(pos.min(total));
+            if let Some(cb) = progress {
+                cb(pos.min(total), Some(total));
+            }
             if offset >= len {
                 break;
             }
