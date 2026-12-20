@@ -33,6 +33,26 @@ cargo build --release -p bbdown-cli
 cargo install --path crates/bbdown-cli
 ```
 
+## Windows 桌面端（GPUI GUI）
+
+`crates/bbdown-gui` 提供基于 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) 的 Windows 原生桌面界面（深色主题、单窗口）：
+
+```powershell
+cargo build --release -p bbdown-gui
+# 产物：target\release\bbdown-gui.exe
+```
+
+界面能力：
+
+- 粘贴链接 / BV / av / ep / 合集空间链接后先「解析」预览（标题、UP 主、分P列表、登录态），再「加入队列」
+- 画质与编码优先级一键切换（1080P 高码率 / 4K / 8K / 1080P / 480P；HEVC / AVC / AV1）
+- 仅音频、下载弹幕、跳过混流、原生下载 / 内置 FluxDown 开关
+- 串行任务队列：自绘进度条、实时速度、已下载 / 总大小、分P计数、后端标识，单页失败不中断其余分P
+- 右侧实时日志（保留最近 400 行）
+- 设置（输出目录、Cookie、ffmpeg 路径）持久化到 `%LOCALAPPDATA%\BBDown\gui\config.json`
+
+GUI 默认使用**内置 FluxDown 的独立实例模式**（见下文），同时内置原生分片引擎作为自动回退。GUI 仅支持 Windows；其它平台编译为占位二进制，不引入 GPUI 依赖。
+
 ## 快速开始
 
 ```bash
@@ -146,6 +166,20 @@ bbdown --downloader fluxdown \
 
 提交任务使用 `POST /api/v1/tasks`，轮询 `GET /api/v1/tasks/{id}`；`status=3` 后校验并落盘，`status=4` 抛出引擎错误，`status=2` 报暂停。FluxDown 不可用或失败时自动回落到 native，由 bbdown 拉起的进程会在任务结束时关闭。
 
+#### 独立实例模式（不干扰用户自己的 FluxDown）
+
+`--fluxdown-isolated`（GUI 中默认开启）保证 bbdown 拉起的 FluxDown 与你手动运行的 FluxDown 完全隔离，互不发现、互不附着、互不共享状态：
+
+- **不探测、不附着**已运行的实例（忽略本机已有端口与 `FLUXDOWN_TOKEN` / `FLUXDOWN_URL`）
+- 每次启动在 `127.0.0.1:0` 申请一个空闲端口，并生成 32 位随机一次性 token（`FLUXDOWN_BIND` + `FLUXDOWN_TOKEN_FORCE=1`）
+- 独立数据目录：Windows `%LOCALAPPDATA%\BBDown\fluxdown-embedded`；macOS `~/Library/Caches/bbdown/fluxdown-embedded`；Linux `$XDG_CACHE_HOME/bbdown/fluxdown-embedded` 或 `~/.cache/bbdown/fluxdown-embedded`
+- Windows 下以 `CREATE_NO_WINDOW` 无窗口启动；端口占用时自动换端口重试（最多 4 个）
+- 任务失败或超时时尽力 `DELETE`/取消远端任务并等待落盘结束后再回退 native，避免孤儿进程继续写文件
+
+```bash
+bbdown --downloader fluxdown --fluxdown-isolated --fluxdown-bin /path/to/fluxdown-agent BV17x411w7KC
+```
+
 ### aria2
 
 ```bash
@@ -246,9 +280,11 @@ GET  /remove-finished/failed
 ```text
 crates/
 ├── bbdown-core       # URL/ID 解析、WBI、接口客户端、playurl、字幕、弹幕、模板
-├── bbdown-download   # native 分片引擎、aria2 RPC、FluxDown REST、后端选择
+├── bbdown-download   # native 分片引擎、aria2 RPC、FluxDown REST（含独立实例模式）、后端选择
 ├── bbdown-mux        # ffmpeg 参数、混流、章节、封面、字幕、FLV 拼接
-└── bbdown-cli        # 命令行、流水线、交互、扫码登录、HTTP 服务
+├── bbdown-engine     # UI 无关的任务流水线：preview / run_job / 事件流
+├── bbdown-cli        # 命令行、交互、扫码登录、HTTP 服务（薄封装在 engine 之上）
+└── bbdown-gui        # Windows GPUI 桌面端（仅 Windows 编译）
 ```
 
 设计约定：
@@ -257,6 +293,9 @@ crates/
 - 错误统一为 `anyhow::Result`，外部进程退出码与响应体保留在错误链中
 - 网络请求默认使用 rustls 校验，不提供关闭证书校验的开关
 - 所有混流统一走 ffmpeg
+- 核心逻辑集中在 `bbdown-engine`，CLI 与 GUI 共用同一套事件驱动的流水线；GUI 通过 `report_progress` 接收高频进度事件并自绘进度
+- 被下载任务的工作目录不会 `set_current_dir`，所有路径按任务根目录绝对化，适合同进程并发
+- DASH 主源失败时按备选地址自动切换；批量分P单页失败继续处理其余页并汇总结果
 
 ## 开发
 
@@ -266,7 +305,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-测试覆盖 BV 转换、WBI 参数、模板渲染、分片续传、FluxDown REST、APP protobuf、HTTP 服务鉴权与路径校验。
+测试覆盖 BV 转换、WBI 参数、模板渲染、分片续传、FluxDown REST（含独立实例默认值校验）、APP protobuf、HTTP 服务鉴权与路径校验。
+
+GitHub Actions 在 Windows 上额外对 `bbdown-gui` 运行 `cargo clippy --all-targets -- -D warnings` 并构建 `bbdown-gui.exe`，随 Release 一起发布为 `bbdown-windows-x86_64-gui.exe`。Linux 上 `bbdown-gui` 编译为占位程序，不影响工作区测试。
 
 ## 许可
 

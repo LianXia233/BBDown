@@ -1,0 +1,22 @@
+[package]
+name = "bbdown-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bbdown-gui"
+path = "src/main.rs"
+
+# Everything is Windows-only: on other platforms `main.rs` compiles to a stub
+# so Linux CI never pulls in GPUI's native dependencies.
+[target.'cfg(target_os = "windows")'.dependencies]
+anyhow.workspace = true
+bbdown-core = { path = "../bbdown-core" }
+bbdown-engine = { path = "../bbdown-engine" }
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true }
+unicode-segmentation = "1"

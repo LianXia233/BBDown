@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
@@ -47,8 +47,10 @@ jobs:
             target: ""
             bin: target/release/bbdown.exe
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Install musl toolchain
         if: matrix.target != ''
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -64,11 +66,24 @@ jobs:
       - name: Build release
         if: matrix.target == ''
         run: cargo build --release --locked -p bbdown-cli
+      - name: Clippy (GUI, Windows)
+        if: matrix.target == ''
+        run: cargo clippy --locked -p bbdown-gui --all-targets -- -D warnings
+      - name: Build release (GPUI GUI, Windows)
+        if: matrix.target == ''
+        run: cargo build --release --locked -p bbdown-gui
       - name: Upload build artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: bbdown-${{ matrix.artifact }}
           path: ${{ matrix.bin }}
+          if-no-files-found: error
+      - name: Upload GUI artifact
+        if: matrix.target == ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: bbdown-windows-x86_64-gui
+          path: target/release/bbdown-gui.exe
           if-no-files-found: error
 
   release:
@@ -78,8 +93,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v7
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: bbdown-*
           path: dist
@@ -89,6 +104,7 @@ jobs:
           mkdir -p release
           cp dist/bbdown-linux-x86_64/bbdown release/bbdown-linux-x86_64
           cp dist/bbdown-windows-x86_64/bbdown.exe release/bbdown-windows-x86_64.exe
+          cp dist/bbdown-windows-x86_64-gui/bbdown-gui.exe release/bbdown-windows-x86_64-gui.exe
           chmod +x release/bbdown-linux-x86_64
       - name: Delete previous releases and tags
         env:
@@ -115,5 +131,6 @@ jobs:
 
           - Linux x86_64: \`bbdown-linux-x86_64\`
           - Windows x86_64: \`bbdown-windows-x86_64.exe\`
+          - Windows x86_64 桌面端（GPUI GUI，内置隔离 FluxDown）: \`bbdown-windows-x86_64-gui.exe\`
 
           提交: \`$GITHUB_SHA\`"

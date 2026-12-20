@@ -5,6 +5,7 @@ members = [
     "crates/bbdown-mux",
     "crates/bbdown-engine",
     "crates/bbdown-cli",
+    "crates/bbdown-gui",
 ]
 resolver = "2"
 
