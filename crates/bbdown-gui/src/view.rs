@@ -15,10 +15,13 @@ use gpui::{
 };
 use gpui_platform::application;
 
+use bbdown_core::qr_login::QrPoll;
 use bbdown_core::util::format_file_size;
 use bbdown_engine::{Event, InfoSummary, JobConfig, JobOutcome, Preview};
 
-use crate::config::{self, config_dir, GuiConfig, ENCODING_PRESETS, QUALITY_PRESETS};
+use crate::config::{
+    self, config_dir, GuiConfig, API_PRESETS, BACKEND_PRESETS, ENCODING_PRESETS, QUALITY_PRESETS,
+};
 use crate::text_input::TextInput;
 
 // ---- White frosted-glass theme (light acrylic) ----
@@ -117,11 +120,7 @@ pub fn run() {
 
 impl Render for AppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let engine_badge = if self.cfg.use_fluxdown {
-            "引擎：内置 FluxDown（独立实例）"
-        } else {
-            "引擎：原生下载"
-        };
+        let engine_badge = format!("引擎：{}", self.cfg.backend_label());
         let header = div()
             .flex()
             .items_center()
@@ -265,6 +264,18 @@ enum BgMsg {
         item: u64,
         result: Result<JobOutcome, String>,
     },
+    LoginQr {
+        seq: u64,
+        result: Result<(Vec<Vec<bool>>, String), String>,
+    },
+    LoginError {
+        seq: u64,
+        error: String,
+    },
+    LoginPoll {
+        seq: u64,
+        state: QrPoll,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -304,6 +315,20 @@ pub struct AppView {
     output_input: gpui::Entity<TextInput>,
     cookie_input: gpui::Entity<TextInput>,
     ffmpeg_input: gpui::Entity<TextInput>,
+    // Advanced settings inputs
+    flux_bin_input: gpui::Entity<TextInput>,
+    flux_data_input: gpui::Entity<TextInput>,
+    flux_url_input: gpui::Entity<TextInput>,
+    flux_token_input: gpui::Entity<TextInput>,
+    aria2_url_input: gpui::Entity<TextInput>,
+    aria2_token_input: gpui::Entity<TextInput>,
+    area_input: gpui::Entity<TextInput>,
+    language_input: gpui::Entity<TextInput>,
+    concurrency_input: gpui::Entity<TextInput>,
+    chunk_size_input: gpui::Entity<TextInput>,
+    delay_input: gpui::Entity<TextInput>,
+    file_pattern_input: gpui::Entity<TextInput>,
+    multi_pattern_input: gpui::Entity<TextInput>,
 
     items: Vec<QueueItem>,
     running: Option<u64>,
@@ -311,6 +336,11 @@ pub struct AppView {
 
     parsing: bool,
     parse_error: String,
+    // QR login
+    login_open: bool,
+    login_status: String,
+    login_qr: Option<Vec<Vec<bool>>>,
+    login_seq: u64,
     preview: Option<PreviewState>,
     preview_seq: u64,
 
@@ -343,6 +373,78 @@ impl AppView {
             )
         });
 
+        let flux_bin_input = cx.new(|cx| {
+            TextInput::new(
+                cfg.fluxdown_bin.clone(),
+                "可选：fluxdown-agent 可执行文件路径（留空自动查找）",
+                cx,
+            )
+        });
+        let flux_data_input = cx.new(|cx| {
+            TextInput::new(
+                cfg.fluxdown_data_dir.clone(),
+                "可选：FluxDown 私有数据目录（留空自动使用隔离目录）",
+                cx,
+            )
+        });
+        let flux_url_input = cx.new(|cx| {
+            TextInput::new(
+                cfg.fluxdown_url.clone(),
+                "外部 FluxDown 地址，如 http://127.0.0.1:8080",
+                cx,
+            )
+        });
+        let flux_token_input = cx.new(|cx| {
+            TextInput::new(
+                cfg.fluxdown_token.clone(),
+                "外部 FluxDown 访问令牌（可选）",
+                cx,
+            )
+        });
+        let aria2_url_input = cx.new(|cx| {
+            TextInput::new(
+                cfg.aria2_url.clone(),
+                "aria2 RPC 地址，如 http://127.0.0.1:6800/jsonrpc",
+                cx,
+            )
+        });
+        let aria2_token_input =
+            cx.new(|cx| TextInput::new(cfg.aria2_token.clone(), "aria2 RPC 令牌（可选）", cx));
+        let area_input = cx.new(|cx| {
+            TextInput::new(
+                cfg.area.clone(),
+                "地区代码，留空默认 cn（如 cn / hk / tw）",
+                cx,
+            )
+        });
+        let language_input =
+            cx.new(|cx| TextInput::new(cfg.language.clone(), "语言代码，留空自动（如 zh-CN）", cx));
+        let concurrency_input =
+            cx.new(|cx| TextInput::new(cfg.concurrency.to_string(), "并发数 1-32", cx));
+        let chunk_size_input = cx
+            .new(|cx| TextInput::new(cfg.chunk_size_mib.to_string(), "分片大小 MiB（1-1024）", cx));
+        let delay_input = cx.new(|cx| {
+            TextInput::new(
+                cfg.delay_per_page.to_string(),
+                "分P间隔毫秒（0 = 不等待）",
+                cx,
+            )
+        });
+        let file_pattern_input = cx.new(|cx| {
+            TextInput::new(
+                cfg.file_pattern.clone(),
+                "单P文件名模板，如 {title}_{dfn}",
+                cx,
+            )
+        });
+        let multi_pattern_input = cx.new(|cx| {
+            TextInput::new(
+                cfg.multi_file_pattern.clone(),
+                "多P文件名模板，如 {title}/{p}_{title}",
+                cx,
+            )
+        });
+
         let bg_task = cx.spawn(async move |this, cx| {
             while let Some(msg) = rx.recv().await {
                 if this
@@ -368,11 +470,28 @@ impl AppView {
             output_input,
             cookie_input,
             ffmpeg_input,
+            flux_bin_input,
+            flux_data_input,
+            flux_url_input,
+            flux_token_input,
+            aria2_url_input,
+            aria2_token_input,
+            area_input,
+            language_input,
+            concurrency_input,
+            chunk_size_input,
+            delay_input,
+            file_pattern_input,
+            multi_pattern_input,
             items: Vec::new(),
             running: None,
             next_id: 1,
             parsing: false,
             parse_error: String::new(),
+            login_open: false,
+            login_status: String::new(),
+            login_qr: None,
+            login_seq: 0,
             preview: None,
             preview_seq: 0,
             logs,
@@ -406,11 +525,67 @@ impl AppView {
         }
         self.cfg.cookie = cookie;
         self.cfg.ffmpeg_path = ffmpeg;
+
+        // Advanced inputs -> cfg
+        let flux_bin = self.flux_bin_input.read(cx).value().trim().to_string();
+        let flux_data = self.flux_data_input.read(cx).value().trim().to_string();
+        let flux_url = self.flux_url_input.read(cx).value().trim().to_string();
+        let flux_token = self.flux_token_input.read(cx).value().trim().to_string();
+        let aria2_url = self.aria2_url_input.read(cx).value().trim().to_string();
+        let aria2_token = self.aria2_token_input.read(cx).value().trim().to_string();
+        let area = self.area_input.read(cx).value().trim().to_string();
+        let language = self.language_input.read(cx).value().trim().to_string();
+        let file_pattern = self.file_pattern_input.read(cx).value().trim().to_string();
+        let multi_file_pattern = self.multi_pattern_input.read(cx).value().trim().to_string();
+
+        let concurrency = self
+            .concurrency_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(self.cfg.concurrency)
+            .clamp(1, 32);
+        let chunk_size_mib = self
+            .chunk_size_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(self.cfg.chunk_size_mib)
+            .clamp(1, 1024);
+        let delay_per_page = self
+            .delay_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .unwrap_or(self.cfg.delay_per_page)
+            .min(600);
+
+        self.cfg.fluxdown_bin = flux_bin.clone();
+        self.cfg.fluxdown_data_dir = flux_data.clone();
+        self.cfg.fluxdown_url = flux_url.clone();
+        self.cfg.fluxdown_token = flux_token.clone();
+        self.cfg.aria2_url = aria2_url.clone();
+        self.cfg.aria2_token = aria2_token.clone();
+        self.cfg.area = area.clone();
+        self.cfg.language = language.clone();
+        self.cfg.file_pattern = file_pattern.clone();
+        self.cfg.multi_file_pattern = multi_file_pattern.clone();
+        self.cfg.concurrency = concurrency;
+        self.cfg.chunk_size_mib = chunk_size_mib;
+        self.cfg.delay_per_page = delay_per_page;
+        self.cfg.normalize();
         self.cfg.save();
+
+        let use_fluxdown = self.cfg.backend() == "fluxdown";
+        let use_aria2 = self.cfg.backend() == "aria2";
+        let isolated = use_fluxdown && self.cfg.fluxdown_isolated;
 
         let data_dir = config_dir();
         let _ = std::fs::create_dir_all(&data_dir);
-        let job = JobConfig {
+        JobConfig {
             url: url.to_string(),
             select_page: self.pages_input.read(cx).value().trim().to_string(),
             dfn_priority: QUALITY_PRESETS[self.cfg.quality_idx % QUALITY_PRESETS.len()]
@@ -420,29 +595,54 @@ impl AppView {
                 .1
                 .to_string(),
             audio_only: self.cfg.audio_only,
+            video_only: self.cfg.video_only,
             download_danmaku: self.cfg.download_danmaku,
             skip_mux: self.cfg.skip_mux,
+            skip_subtitle: self.cfg.skip_subtitle,
+            skip_cover: self.cfg.skip_cover,
+            simply_mux: self.cfg.simply_mux,
+            keep_ai: self.cfg.keep_ai,
+            save_archives: self.cfg.save_archives,
             cookie: self.cfg.cookie.clone(),
             ffmpeg_path: self.cfg.ffmpeg_path.clone(),
             work_dir: self.cfg.output_dir.clone(),
             data_dir: data_dir.to_string_lossy().into_owned(),
             report_progress: true,
-            concurrency: self.cfg.concurrency.max(1),
+            concurrency,
+            chunk_size: chunk_size_mib,
+            file_pattern,
+            multi_file_pattern,
+            delay_per_page,
+            area,
+            language,
+            use_tv_api: self.cfg.api_idx % API_PRESETS.len() == 1,
+            use_app_api: self.cfg.api_idx % API_PRESETS.len() == 2,
+            use_intl_api: self.cfg.api_idx % API_PRESETS.len() == 3,
             // Key isolation switches: never attach to a running FluxDown,
             // never reuse its data dir, port or token.
-            downloader: if self.cfg.use_fluxdown {
-                "fluxdown"
+            downloader: self.cfg.backend().to_string(),
+            fluxdown_bin: flux_bin,
+            fluxdown_data_dir: flux_data,
+            fluxdown_isolated: use_fluxdown && self.cfg.fluxdown_isolated,
+            fluxdown_autostart: use_fluxdown && self.cfg.fluxdown_autostart,
+            fluxdown_url: if use_fluxdown && !isolated {
+                flux_url
             } else {
-                "native"
-            }
-            .to_string(),
-            fluxdown_isolated: self.cfg.use_fluxdown,
-            fluxdown_autostart: self.cfg.use_fluxdown,
-            fluxdown_url: String::new(),
-            fluxdown_token: String::new(),
+                String::new()
+            },
+            fluxdown_token: if use_fluxdown && !isolated {
+                flux_token
+            } else {
+                String::new()
+            },
+            aria2_url: if use_aria2 { aria2_url } else { String::new() },
+            aria2_token: if use_aria2 {
+                aria2_token
+            } else {
+                String::new()
+            },
             ..JobConfig::default()
-        };
-        job
+        }
     }
 
     fn on_parse(&mut self, cx: &mut Context<Self>) {
@@ -489,10 +689,11 @@ impl AppView {
 
         let id = self.next_id;
         self.next_id += 1;
-        let backend = if job.downloader == "fluxdown" {
-            "FluxDown · 独立实例".to_string()
-        } else {
-            "原生下载".to_string()
+        let backend = match job.downloader.as_str() {
+            "fluxdown" if job.fluxdown_isolated => "FluxDown · 独立实例".to_string(),
+            "fluxdown" => "FluxDown · 外部实例".to_string(),
+            "aria2" => "aria2 RPC".to_string(),
+            _ => "原生下载".to_string(),
         };
         self.items.push(QueueItem {
             id,
@@ -551,7 +752,7 @@ impl AppView {
         });
     }
 
-    fn handle_bg(&mut self, msg: BgMsg, _cx: &mut Context<Self>) {
+    fn handle_bg(&mut self, msg: BgMsg, cx: &mut Context<Self>) {
         match msg {
             BgMsg::Preview { seq, result } => {
                 if seq != self.preview_seq {
@@ -578,6 +779,62 @@ impl AppView {
                     Err(e) => {
                         self.parse_error = e.clone();
                         self.push_log(format!("解析失败: {e}"));
+                    }
+                }
+            }
+            BgMsg::LoginQr { seq, result } => {
+                if seq != self.login_seq {
+                    return;
+                }
+                match result {
+                    Ok((matrix, _url)) => {
+                        self.login_qr = Some(matrix);
+                        self.login_status = "请使用 B 站 App 扫码登录".to_string();
+                        self.push_log("登录二维码已生成，请使用 B 站 App 扫描");
+                    }
+                    Err(e) => {
+                        self.login_qr = None;
+                        self.login_status = format!("获取登录二维码失败: {e}");
+                        self.push_log(format!("获取登录二维码失败: {e}"));
+                    }
+                }
+            }
+            BgMsg::LoginError { seq, error } => {
+                if seq != self.login_seq {
+                    return;
+                }
+                self.login_qr = None;
+                self.login_status = format!("扫码登录失败: {error}");
+                self.push_log(format!("扫码登录失败: {error}"));
+            }
+            BgMsg::LoginPoll { seq, state } => {
+                if seq != self.login_seq {
+                    return;
+                }
+                match state {
+                    QrPoll::Waiting => {}
+                    QrPoll::Scanned => {
+                        self.login_status = "已扫码，请在手机端确认登录".to_string();
+                    }
+                    QrPoll::Expired => {
+                        self.login_qr = None;
+                        self.login_status = "二维码已过期，请点击「刷新二维码」".to_string();
+                        self.push_log("登录二维码已过期");
+                    }
+                    QrPoll::Confirmed { cookie } => {
+                        self.login_qr = None;
+                        self.login_status = "登录成功，凭据已保存".to_string();
+                        let data_dir = config_dir();
+                        let _ = std::fs::create_dir_all(&data_dir);
+                        if let Err(e) = std::fs::write(data_dir.join("BBDown.data"), &cookie) {
+                            self.push_log(format!("写入 BBDown.data 失败: {e}"));
+                        }
+                        let saved = cookie.clone();
+                        self.cookie_input
+                            .update(cx, |input, cx| input.set_value(saved, cx));
+                        self.cfg.cookie = cookie;
+                        self.cfg.save();
+                        self.push_log("B 站扫码登录成功，Cookie 已保存到 BBDown.data 并填入输入框");
                     }
                 }
             }
@@ -760,12 +1017,163 @@ impl AppView {
         cx.notify();
     }
 
+    fn start_login(&mut self, cx: &mut Context<Self>) {
+        self.login_seq = self.login_seq.wrapping_add(1);
+        let seq = self.login_seq;
+        self.login_open = true;
+        self.login_qr = None;
+        self.login_status = "正在获取登录二维码…".to_string();
+        let tx = self.tx.clone();
+        self.push_log("正在获取 B 站登录二维码…");
+        runtime().spawn(async move {
+            use bbdown_core::qr_login;
+            match qr_login::web_generate().await {
+                Ok(qr) => {
+                    match qr_matrix(&qr.url) {
+                        Ok(matrix) => {
+                            let _ = tx.send(BgMsg::LoginQr {
+                                seq,
+                                result: Ok((matrix, qr.url.clone())),
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(BgMsg::LoginError { seq, error: e });
+                            return;
+                        }
+                    }
+                    loop {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        match qr_login::web_poll(&qr.qrcode_key).await {
+                            Ok(QrPoll::Waiting) => continue,
+                            Ok(QrPoll::Scanned) => {
+                                let _ = tx.send(BgMsg::LoginPoll {
+                                    seq,
+                                    state: QrPoll::Scanned,
+                                });
+                            }
+                            Ok(poll @ QrPoll::Confirmed { .. }) | Ok(poll @ QrPoll::Expired) => {
+                                let _ = tx.send(BgMsg::LoginPoll { seq, state: poll });
+                                break;
+                            }
+                            Err(e) => {
+                                let _ = tx.send(BgMsg::LoginError {
+                                    seq,
+                                    error: format!("{e:#}"),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(BgMsg::LoginError {
+                        seq,
+                        error: format!("{e:#}"),
+                    });
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    fn render_login(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut children: Vec<AnyElement> = Vec::new();
+        children.push(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(section_title("B 站扫码登录"))
+                .child(
+                    action_button(
+                        "btn-login-refresh",
+                        "刷新二维码",
+                        SECONDARY_BG,
+                        SECONDARY_HOVER,
+                        TEXT,
+                    )
+                    .h(px(28.))
+                    .px(px(10.))
+                    .on_click(
+                        cx.listener(|this, _: &gpui::ClickEvent, _w, cx| this.start_login(cx)),
+                    ),
+                )
+                .into_any_element(),
+        );
+        match &self.login_qr {
+            Some(matrix) => children.push(render_qr_matrix(matrix)),
+            None => children.push(
+                div()
+                    .w(px(180.))
+                    .h(px(180.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgba(BORDER))
+                    .bg(rgba(INPUT_BG))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(text_dim("二维码暂不可用", 12.))
+                    .into_any_element(),
+            ),
+        }
+        let (color, size) =
+            if self.login_status.contains("失败") || self.login_status.contains("过期") {
+                (DANGER, 12.5)
+            } else if self.login_status.contains("成功") {
+                (SUCCESS, 12.5)
+            } else {
+                (MUTED, 12.5)
+            };
+        children.push(text_colored(self.login_status.clone(), color, size).into_any_element());
+        children.push(
+            text_dim(
+                "打开 B 站手机 App → 右上角「扫一扫」→ 扫描上方二维码 → 在手机上确认登录。登录成功后凭据会自动填入 Cookie 并保存到 BBDown.data。",
+                11.5,
+            )
+            .into_any_element(),
+        );
+        panel()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(children)
+            .into_any_element()
+    }
+
+    fn cycle_backend(&mut self, cx: &mut Context<Self>) {
+        let cur = self.cfg.backend();
+        let idx = BACKEND_PRESETS
+            .iter()
+            .position(|(_, id)| *id == cur)
+            .unwrap_or(0);
+        let (_, next) = BACKEND_PRESETS[(idx + 1) % BACKEND_PRESETS.len()];
+        self.cfg.use_fluxdown = next == "fluxdown";
+        self.cfg.use_aria2 = next == "aria2";
+        self.cfg.save();
+        cx.notify();
+    }
+
+    fn cycle_api(&mut self, cx: &mut Context<Self>) {
+        self.cfg.api_idx = (self.cfg.api_idx + 1) % API_PRESETS.len();
+        self.cfg.save();
+        cx.notify();
+    }
+
     fn toggle_field(&mut self, which: Toggle, cx: &mut Context<Self>) {
         match which {
             Toggle::AudioOnly => self.cfg.audio_only = !self.cfg.audio_only,
             Toggle::Danmaku => self.cfg.download_danmaku = !self.cfg.download_danmaku,
             Toggle::SkipMux => self.cfg.skip_mux = !self.cfg.skip_mux,
-            Toggle::FluxDown => self.cfg.use_fluxdown = !self.cfg.use_fluxdown,
+            Toggle::VideoOnly => self.cfg.video_only = !self.cfg.video_only,
+            Toggle::SkipSubtitle => self.cfg.skip_subtitle = !self.cfg.skip_subtitle,
+            Toggle::SkipCover => self.cfg.skip_cover = !self.cfg.skip_cover,
+            Toggle::SimplyMux => self.cfg.simply_mux = !self.cfg.simply_mux,
+            Toggle::KeepAi => self.cfg.keep_ai = !self.cfg.keep_ai,
+            Toggle::SaveArchives => self.cfg.save_archives = !self.cfg.save_archives,
+            Toggle::FluxIsolated => self.cfg.fluxdown_isolated = !self.cfg.fluxdown_isolated,
+            Toggle::FluxAutostart => self.cfg.fluxdown_autostart = !self.cfg.fluxdown_autostart,
+            Toggle::AdvancedOpen => self.cfg.advanced_open = !self.cfg.advanced_open,
         }
         self.cfg.save();
         cx.notify();
@@ -859,14 +1267,6 @@ impl AppView {
                         this.toggle_field(Toggle::SkipMux, cx)
                     }),
                 ))
-                .child(toggle_chip(
-                    "tg-fluxdown",
-                    "内置 FluxDown（独立实例）",
-                    self.cfg.use_fluxdown,
-                    cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
-                        this.toggle_field(Toggle::FluxDown, cx)
-                    }),
-                ))
                 .into_any_element(),
         );
 
@@ -913,6 +1313,7 @@ impl AppView {
                                 div()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
                                     .child(s.title.clone()),
                             )
                             .child(text_dim(
@@ -1024,7 +1425,26 @@ impl AppView {
                     .items_center()
                     .gap_2()
                     .child(text_dim("Cookie", 13.).w(px(64.)))
-                    .child(input_shell().flex_1().child(self.cookie_input.clone())),
+                    .child(
+                        input_shell()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.cookie_input.clone()),
+                    )
+                    .child(
+                        action_button(
+                            "btn-login",
+                            "扫码登录",
+                            ACCENT_SOFT,
+                            0x2563eb33,
+                            ACCENT_SOFT_FG,
+                        )
+                        .h(px(34.))
+                        .px(px(10.))
+                        .on_click(
+                            cx.listener(|this, _: &gpui::ClickEvent, _w, cx| this.start_login(cx)),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -1047,6 +1467,13 @@ impl AppView {
                 .children(vec![settings.into_any_element()])
                 .into_any_element(),
         );
+
+        if self.login_open {
+            col.push(self.render_login(cx));
+        }
+
+        // ---- Advanced settings card (collapsible) ----
+        col.push(self.render_advanced(cx));
 
         // ---- Queue card ----
         let mut queue_children: Vec<AnyElement> = Vec::new();
@@ -1107,6 +1534,218 @@ impl AppView {
             .flex_col()
             .gap_3()
             .children(col)
+            .into_any_element()
+    }
+
+    fn render_advanced(&self, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.cfg.advanced_open;
+        let chevron = if open { "▾" } else { "▸" };
+        let summary = format!(
+            "{} · 并发 {} · {}",
+            self.cfg.backend_label(),
+            self.cfg.concurrency,
+            self.cfg.api_label()
+        );
+        let header = div()
+            .id("adv-toggle")
+            .flex()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(section_title("高级设置"))
+                    .child(text_dim(chevron, 13.)),
+            )
+            .child(text_dim(summary, 12.))
+            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
+                this.toggle_field(Toggle::AdvancedOpen, cx)
+            }));
+
+        let mut card: Vec<AnyElement> = vec![header.into_any_element()];
+        if !open {
+            return panel()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(card)
+                .into_any_element();
+        }
+
+        let backend = self.cfg.backend();
+
+        // ---- Downloader section ----
+        card.push(adv_title("下载器").into_any_element());
+        card.push(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(text_dim("下载后端", 13.).w(px(96.)).flex_shrink_0())
+                .child(chip_button(
+                    "chip-backend",
+                    format!("{}  ›", self.cfg.backend_label()),
+                    cx.listener(|this, _: &gpui::ClickEvent, _w, cx| this.cycle_backend(cx)),
+                ))
+                .into_any_element(),
+        );
+
+        if backend == "fluxdown" {
+            card.push(field_row("FluxDown 路径", self.flux_bin_input.clone()));
+            card.push(field_row("数据目录", self.flux_data_input.clone()));
+            card.push(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(toggle_chip(
+                        "tg-flux-isolated",
+                        "独立实例（隔离运行）",
+                        self.cfg.fluxdown_isolated,
+                        cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
+                            this.toggle_field(Toggle::FluxIsolated, cx)
+                        }),
+                    ))
+                    .child(toggle_chip(
+                        "tg-flux-autostart",
+                        "自动拉起服务",
+                        self.cfg.fluxdown_autostart,
+                        cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
+                            this.toggle_field(Toggle::FluxAutostart, cx)
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+            if !self.cfg.fluxdown_isolated {
+                card.push(field_row("服务地址", self.flux_url_input.clone()));
+                card.push(field_row("访问令牌", self.flux_token_input.clone()));
+            }
+            card.push(text_dim(
+                if self.cfg.fluxdown_isolated {
+                    "独立实例：随机本地端口 + 一次性令牌 + 私有数据目录，不会挂到或干扰你自己运行的 FluxDown。"
+                } else {
+                    "外部实例：连接已运行的 FluxDown 服务（使用上面的地址与令牌）。"
+                },
+                11.5,
+            ).into_any_element());
+        } else if backend == "aria2" {
+            card.push(field_row("aria2 地址", self.aria2_url_input.clone()));
+            card.push(field_row("RPC Token", self.aria2_token_input.clone()));
+            card.push(
+                text_dim(
+                    "aria2 模式：通过 JSON-RPC 将任务交给已运行的 aria2（推荐 1.36+）。",
+                    11.5,
+                )
+                .into_any_element(),
+            );
+        } else {
+            card.push(
+                text_dim(
+                    "原生分片引擎：内置多线程分片下载与合并，不依赖外部下载器。",
+                    11.5,
+                )
+                .into_any_element(),
+            );
+        }
+
+        // ---- Engine section ----
+        card.push(adv_title("下载引擎与流水线").into_any_element());
+        card.push(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(text_dim("接口", 13.).w(px(96.)).flex_shrink_0())
+                .child(chip_button(
+                    "chip-api",
+                    format!("{}  ›", self.cfg.api_label()),
+                    cx.listener(|this, _: &gpui::ClickEvent, _w, cx| this.cycle_api(cx)),
+                ))
+                .child(text_dim("地区", 13.))
+                .child(
+                    input_shell()
+                        .w(px(86.))
+                        .h(px(30.))
+                        .child(self.area_input.clone()),
+                )
+                .child(text_dim("语言", 13.))
+                .child(
+                    input_shell()
+                        .w(px(100.))
+                        .h(px(30.))
+                        .child(self.language_input.clone()),
+                )
+                .into_any_element(),
+        );
+        card.push(field_row("并发数", self.concurrency_input.clone()));
+        card.push(field_row("分片大小", self.chunk_size_input.clone()));
+        card.push(field_row("分P间隔", self.delay_input.clone()));
+        card.push(field_row("单P模板", self.file_pattern_input.clone()));
+        card.push(field_row("多P模板", self.multi_pattern_input.clone()));
+        card.push(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(toggle_chip(
+                    "tg-video-only",
+                    "仅视频",
+                    self.cfg.video_only,
+                    cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
+                        this.toggle_field(Toggle::VideoOnly, cx)
+                    }),
+                ))
+                .child(toggle_chip(
+                    "tg-skip-subtitle",
+                    "跳过字幕",
+                    self.cfg.skip_subtitle,
+                    cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
+                        this.toggle_field(Toggle::SkipSubtitle, cx)
+                    }),
+                ))
+                .child(toggle_chip(
+                    "tg-skip-cover",
+                    "跳过封面",
+                    self.cfg.skip_cover,
+                    cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
+                        this.toggle_field(Toggle::SkipCover, cx)
+                    }),
+                ))
+                .child(toggle_chip(
+                    "tg-simply-mux",
+                    "简单混流（不转码）",
+                    self.cfg.simply_mux,
+                    cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
+                        this.toggle_field(Toggle::SimplyMux, cx)
+                    }),
+                ))
+                .child(toggle_chip(
+                    "tg-keep-ai",
+                    "保留 AI 字幕",
+                    self.cfg.keep_ai,
+                    cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
+                        this.toggle_field(Toggle::KeepAi, cx)
+                    }),
+                ))
+                .child(toggle_chip(
+                    "tg-save-archives",
+                    "记录已下载",
+                    self.cfg.save_archives,
+                    cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
+                        this.toggle_field(Toggle::SaveArchives, cx)
+                    }),
+                ))
+                .into_any_element(),
+        );
+
+        panel()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(card)
             .into_any_element()
     }
 
@@ -1291,6 +1930,7 @@ impl AppView {
             .border_1()
             .border_color(rgba(BORDER))
             .rounded_lg()
+            .overflow_hidden()
             .p_3()
             .flex()
             .flex_col()
@@ -1328,7 +1968,15 @@ enum Toggle {
     AudioOnly,
     Danmaku,
     SkipMux,
-    FluxDown,
+    VideoOnly,
+    SkipSubtitle,
+    SkipCover,
+    SimplyMux,
+    KeepAi,
+    SaveArchives,
+    FluxIsolated,
+    FluxAutostart,
+    AdvancedOpen,
 }
 
 // ---------- small view helpers ----------
@@ -1367,6 +2015,74 @@ fn text_colored(text: impl Into<SharedString>, color: u32, size: f32) -> Div {
         .child(text.into())
 }
 
+fn qr_matrix(text: &str) -> Result<Vec<Vec<bool>>, String> {
+    let code = qrcode::QrCode::new(text.as_bytes()).map_err(|e| format!("生成二维码失败: {e}"))?;
+    let width = code.width();
+    let colors = code.to_colors();
+    Ok((0..width)
+        .map(|y| {
+            (0..width)
+                .map(|x| colors[y * width + x] == qrcode::Color::Dark)
+                .collect()
+        })
+        .collect())
+}
+
+fn render_qr_matrix(matrix: &[Vec<bool>]) -> AnyElement {
+    const QUIET: usize = 2;
+    const CELL: f32 = 4.;
+    let n = matrix.len();
+    let mut rows: Vec<AnyElement> = Vec::with_capacity(n + QUIET * 2);
+    for y in 0..n + QUIET * 2 {
+        let mut cells: Vec<AnyElement> = Vec::with_capacity(n + QUIET * 2);
+        for x in 0..n + QUIET * 2 {
+            let dark = y >= QUIET
+                && y < n + QUIET
+                && x >= QUIET
+                && x < n + QUIET
+                && matrix[y - QUIET][x - QUIET];
+            cells.push(
+                div()
+                    .w(px(CELL))
+                    .h(px(CELL))
+                    .flex_shrink_0()
+                    .bg(rgb(if dark { 0x000000 } else { 0xffffff }))
+                    .into_any_element(),
+            );
+        }
+        rows.push(div().flex().children(cells).into_any_element());
+    }
+    div()
+        .p(px(8.))
+        .bg(rgb(0xffffff))
+        .rounded_md()
+        .border_1()
+        .border_color(rgba(BORDER))
+        .flex()
+        .justify_center()
+        .child(div().flex().flex_col().children(rows))
+        .into_any_element()
+}
+
+fn adv_title(text: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(12.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(ACCENT_SOFT_FG))
+        .mt_1()
+        .child(text.into())
+}
+
+fn field_row(label: &'static str, input: gpui::Entity<TextInput>) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(text_dim(label, 13.).w(px(96.)).flex_shrink_0())
+        .child(input_shell().flex_1().min_w_0().child(input))
+        .into_any_element()
+}
+
 fn input_shell() -> Div {
     div()
         .bg(rgba(INPUT_BG))
@@ -1374,6 +2090,7 @@ fn input_shell() -> Div {
         .border_color(rgba(BORDER))
         .rounded_md()
         .text_color(rgb(TEXT))
+        .overflow_hidden()
         .flex()
         .items_center()
 }

@@ -6,6 +6,7 @@ pub mod bv;
 pub mod danmaku;
 pub mod id;
 pub mod model;
+pub mod qr_login;
 pub mod subtitle;
 pub mod util;
 pub mod wbi;

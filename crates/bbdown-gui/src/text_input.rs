@@ -45,6 +45,9 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// Horizontal scroll offset in pixels so the caret stays visible in a
+    /// narrow input instead of letting the text spill past the box.
+    scroll_x: Pixels,
     is_selecting: bool,
 }
 
@@ -63,12 +66,23 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_x: px(0.),
             is_selecting: false,
         }
     }
 
     pub fn value(&self) -> String {
         self.content.to_string()
+    }
+
+    /// Replace the whole text (e.g. after a QR-code login fills in the cookie).
+    pub fn set_value(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
+        self.content = value.into().into();
+        self.selected_range = 0..0;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.scroll_x = px(0.);
+        cx.notify();
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
@@ -224,7 +238,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)
     }
 
     fn select_to(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -431,11 +445,11 @@ impl EntityInputHandler for TextInput {
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
-                bounds.left() + last_layout.x_for_index(range.start),
+                bounds.left() + last_layout.x_for_index(range.start) - self.scroll_x,
                 bounds.top(),
             ),
             point(
-                bounds.left() + last_layout.x_for_index(range.end),
+                bounds.left() + last_layout.x_for_index(range.end) - self.scroll_x,
                 bounds.bottom(),
             ),
         ))
@@ -465,7 +479,7 @@ impl EntityInputHandler for TextInput {
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.closest_index_for_x(line_point.x);
+        let utf8_index = last_layout.closest_index_for_x(line_point.x + self.scroll_x);
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -478,6 +492,7 @@ struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll_x: Pixels,
 }
 
 impl Element for TextElement {
@@ -567,12 +582,38 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
+        let view_width = bounds.size.width;
+
+        // Keep the caret (or active selection edge) inside the visible area.
+        let mut scroll_x = input.scroll_x;
+        if selected_range.is_empty() {
+            let right_limit = view_width - px(2.);
+            if cursor_pos - scroll_x > right_limit {
+                scroll_x = cursor_pos - right_limit;
+            }
+            if cursor_pos - scroll_x < px(0.) {
+                scroll_x = cursor_pos;
+            }
+        } else {
+            let sel_start = line.x_for_index(selected_range.start);
+            let sel_end = line.x_for_index(selected_range.end);
+            if sel_end - scroll_x > view_width {
+                scroll_x = sel_end - view_width;
+            }
+            if sel_start - scroll_x < px(0.) {
+                scroll_x = sel_start;
+            }
+        }
+        if scroll_x < px(0.) {
+            scroll_x = px(0.);
+        }
+
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
+                        point(bounds.left() + cursor_pos - scroll_x, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
                     rgb(CURSOR_COLOR),
@@ -583,11 +624,11 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line.x_for_index(selected_range.start),
+                            bounds.left() + line.x_for_index(selected_range.start) - scroll_x,
                             bounds.top(),
                         ),
                         point(
-                            bounds.left() + line.x_for_index(selected_range.end),
+                            bounds.left() + line.x_for_index(selected_range.end) - scroll_x,
                             bounds.bottom(),
                         ),
                     ),
@@ -600,6 +641,7 @@ impl Element for TextElement {
             line: Some(line),
             cursor,
             selection,
+            scroll_x,
         }
     }
 
@@ -622,9 +664,10 @@ impl Element for TextElement {
         if let Some(selection) = prepaint.selection.take() {
             window.paint_quad(selection)
         }
+        let scroll_x = prepaint.scroll_x;
         let line = prepaint.line.take().unwrap();
         line.paint(
-            bounds.origin,
+            point(bounds.left() - scroll_x, bounds.top()),
             window.line_height(),
             gpui::TextAlign::Left,
             None,
@@ -642,6 +685,7 @@ impl Element for TextElement {
         self.input.update(cx, |input, _cx| {
             input.last_layout = Some(line);
             input.last_bounds = Some(bounds);
+            input.scroll_x = scroll_x;
         });
     }
 }
@@ -677,7 +721,16 @@ impl Render for TextInput {
             .items_center()
             .line_height(px(20.))
             .text_size(px(14.))
-            .child(TextElement { input: cx.entity() })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(TextElement { input: cx.entity() }),
+            )
     }
 }
 
