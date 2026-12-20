@@ -35,7 +35,7 @@ cargo install --path crates/bbdown-cli
 
 ## Windows 桌面端（GPUI GUI）
 
-`crates/bbdown-gui` 提供基于 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) 的 Windows 原生桌面界面（深色主题、单窗口）：
+`crates/bbdown-gui` 提供基于 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) 的 Windows 原生桌面界面（默认白色毛玻璃主题、单窗口）：
 
 ```powershell
 cargo build --release -p bbdown-gui
@@ -43,6 +43,8 @@ cargo build --release -p bbdown-gui
 ```
 
 界面能力：
+
+- 默认**白色毛玻璃（亚克力）主题**：窗口启用 `WindowBackgroundAppearance::Blurred`（DWM Acrylic 模糊），面板/输入框/卡片为半透明白色叠层；同时强制浅色标题栏（`DWMWA_USE_IMMERSIVE_DARK_MODE=0`，Win11 上把标题栏染成近白玻璃色）以匹配内容
 
 - 粘贴链接 / BV / av / ep / 合集空间链接后先「解析」预览（标题、UP 主、分P列表、登录态），再「加入队列」
 - 画质与编码优先级一键切换（1080P 高码率 / 4K / 8K / 1080P / 480P；HEVC / AVC / AV1）

@@ -696,10 +696,12 @@ dependencies = [
  "bbdown-engine",
  "gpui",
  "gpui_platform",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tokio",
  "unicode-segmentation",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

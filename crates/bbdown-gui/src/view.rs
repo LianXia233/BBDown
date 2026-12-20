@@ -1,7 +1,7 @@
 //! GPUI desktop view for BBDown (Windows).
 //!
-//! One window, dark theme, three areas: configuration & queue on the left,
-//! live log stream on the right. All heavy work runs on a shared Tokio
+//! One window, white frosted-glass (light acrylic) theme, three areas:
+//! configuration & queue on the left, live log stream on the right. All heavy work runs on a shared Tokio
 //! runtime and reports back through an unbounded channel.
 
 use std::sync::{Arc, OnceLock};
@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    actions, div, img, px, rgb, size, AnyElement, App, Bounds, Context, Div, ElementId, Focusable,
-    FontWeight, ObjectFit, Render, SharedString, Stateful, TitlebarOptions, Window, WindowBounds,
-    WindowOptions,
+    actions, div, img, px, rgb, rgba, size, AnyElement, App, Bounds, Context, Div, ElementId,
+    Focusable, FontWeight, ObjectFit, Render, SharedString, Stateful, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 
@@ -21,17 +21,30 @@ use bbdown_engine::{Event, InfoSummary, JobConfig, JobOutcome, Preview};
 use crate::config::{self, config_dir, GuiConfig, ENCODING_PRESETS, QUALITY_PRESETS};
 use crate::text_input::TextInput;
 
-const BG: u32 = 0x0f1115;
-const PANEL: u32 = 0x171a21;
-const CARD: u32 = 0x1d212b;
-const INPUT_BG: u32 = 0x11141b;
-const BORDER: u32 = 0x2a2f3a;
-const TEXT: u32 = 0xe6e8ee;
-const MUTED: u32 = 0x8b93a3;
-const ACCENT: u32 = 0x4f8cff;
-const ACCENT_HOVER: u32 = 0x6ea1ff;
-const SUCCESS: u32 = 0x34d399;
-const DANGER: u32 = 0xf87171;
+// ---- White frosted-glass theme (light acrylic) ----
+// Surfaces use RGBA hex (0xRRGGBBAA). The window itself is rendered with
+// `WindowBackgroundAppearance::Blurred` (DWM acrylic), and these translucent
+// white layers sit on top to give a soft frosted-glass look.
+/// Translucent white scrim over the blurred desktop behind the window.
+const GLASS_BG: u32 = 0xf6f8fcb0;
+const HEADER_BG: u32 = 0xffffff5c;
+const PANEL: u32 = 0xffffffa6;
+const CARD: u32 = 0xffffffc4;
+const INPUT_BG: u32 = 0xf4f6fbcc;
+const BORDER: u32 = 0x0f172a22;
+const TEXT: u32 = 0x18202c;
+const MUTED: u32 = 0x5c6779;
+const FAINT: u32 = 0x8b95a8;
+const LOG_TEXT: u32 = 0x2a3442;
+const ACCENT: u32 = 0x2563eb;
+const ACCENT_HOVER: u32 = 0x3b82f6;
+const ACCENT_SOFT: u32 = 0x2563eb26;
+const ACCENT_SOFT_FG: u32 = 0x1d4ed8;
+const SUCCESS: u32 = 0x059669;
+const DANGER: u32 = 0xdc2626;
+const SECONDARY_BG: u32 = 0x0f172a12;
+const SECONDARY_HOVER: u32 = 0x0f172a20;
+const TRACK_BG: u32 = 0x0f172a1a;
 
 const MAX_LOG_LINES: usize = 400;
 const LOG_SHOWN: usize = 220;
@@ -87,6 +100,9 @@ pub fn run() {
                     title: Some("BBDown".into()),
                     ..Default::default()
                 }),
+                // DWM acrylic backdrop on Windows: our translucent white
+                // surfaces sit on top of the blurred content behind.
+                window_background: WindowBackgroundAppearance::Blurred,
                 ..Default::default()
             },
             |window, cx| {
@@ -94,6 +110,7 @@ pub fn run() {
                 let view = cx.new(|cx| AppView::new(cfg, cx));
                 let focus = view.read(cx).url_input.focus_handle(cx);
                 window.focus(&focus, cx);
+                apply_light_titlebar(window);
                 view
             },
         );
@@ -116,9 +133,9 @@ impl Render for AppView {
             .flex_shrink_0()
             .h(px(54.))
             .px(px(18.))
-            .bg(rgb(PANEL))
+            .bg(rgba(HEADER_BG))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgba(BORDER))
             .child(
                 div()
                     .flex()
@@ -143,8 +160,8 @@ impl Render for AppView {
                             .px(px(10.))
                             .py(px(5.))
                             .rounded_full()
-                            .bg(rgb(0x1e3a5f))
-                            .text_color(rgb(0xbfdbfe))
+                            .bg(rgba(ACCENT_SOFT))
+                            .text_color(rgb(ACCENT_SOFT_FG))
                             .text_size(px(12.))
                             .child(engine_badge),
                     )
@@ -163,7 +180,7 @@ impl Render for AppView {
 
         div()
             .size_full()
-            .bg(rgb(BG))
+            .bg(rgba(GLASS_BG))
             .text_color(rgb(TEXT))
             .font_family("Microsoft YaHei UI")
             .flex()
@@ -179,6 +196,51 @@ impl Render for AppView {
                     .child(left)
                     .child(right),
             )
+    }
+}
+
+/// Force a light, white-tinted native title bar so it matches the light
+/// frosted-glass content even when Windows is set to dark mode.
+///
+/// - `DWMWA_USE_IMMERSIVE_DARK_MODE = 0` works on Windows 10 1809+ / 11.
+/// - `DWMWA_CAPTION_COLOR` / `DWMWA_TEXT_COLOR` apply on Windows 11 22000+;
+///   older builds simply ignore them.
+fn apply_light_titlebar(window: &Window) {
+    use raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    };
+
+    let Ok(handle) = raw_window_handle::HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as *mut core::ffi::c_void;
+    // COLORREF is 0x00BBGGRR.
+    let light_mode: u32 = 0;
+    let caption: u32 = 0x00faf7f4; // near-white glass tint (R=f4, G=f7, B=fa)
+    let text: u32 = 0x002c2018; // dark slate (R=18, G=20, B=2c)
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            &light_mode as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR as u32,
+            &caption as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR as u32,
+            &text as *const _ as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
     }
 }
 
@@ -731,9 +793,10 @@ impl AppView {
                     ),
                 )
                 .child(
-                    action_button("btn-add", "加入队列", 0x2b3242, 0x364057, TEXT).on_click(
-                        cx.listener(|this, _: &gpui::ClickEvent, _w, cx| this.on_add_to_queue(cx)),
-                    ),
+                    action_button("btn-add", "加入队列", SECONDARY_BG, SECONDARY_HOVER, TEXT)
+                        .on_click(cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
+                            this.on_add_to_queue(cx)
+                        })),
                 )
                 .into_any_element(),
         );
@@ -829,7 +892,7 @@ impl AppView {
                             .h(px(84.))
                             .rounded_md()
                             .overflow_hidden()
-                            .bg(rgb(INPUT_BG))
+                            .bg(rgba(INPUT_BG))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -911,9 +974,9 @@ impl AppView {
             }
             url_card.push(
                 div()
-                    .bg(rgb(INPUT_BG))
+                    .bg(rgba(INPUT_BG))
                     .border_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgba(BORDER))
                     .rounded_md()
                     .p_3()
                     .flex()
@@ -946,7 +1009,7 @@ impl AppView {
                     .child(text_dim("输出目录", 13.).w(px(64.)))
                     .child(input_shell().flex_1().child(self.output_input.clone()))
                     .child(
-                        action_button("btn-open-out", "打开", 0x2b3242, 0x364057, TEXT)
+                        action_button("btn-open-out", "打开", SECONDARY_BG, SECONDARY_HOVER, TEXT)
                             .h(px(34.))
                             .px(px(10.))
                             .on_click(cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
@@ -998,12 +1061,18 @@ impl AppView {
                 .justify_between()
                 .child(section_title("任务队列"))
                 .child(
-                    action_button("btn-clear", "清理已完成", 0x2b3242, 0x364057, TEXT)
-                        .h(px(28.))
-                        .px(px(10.))
-                        .on_click(cx.listener(|this, _: &gpui::ClickEvent, _w, cx| {
-                            this.clear_finished(cx)
-                        })),
+                    action_button(
+                        "btn-clear",
+                        "清理已完成",
+                        SECONDARY_BG,
+                        SECONDARY_HOVER,
+                        TEXT,
+                    )
+                    .h(px(28.))
+                    .px(px(10.))
+                    .on_click(
+                        cx.listener(|this, _: &gpui::ClickEvent, _w, cx| this.clear_finished(cx)),
+                    ),
                 )
                 .into_any_element(),
         );
@@ -1094,7 +1163,7 @@ impl AppView {
         let remove = if is_running {
             div().w(px(28.)).h(px(28.)).into_any_element()
         } else {
-            action_button(format!("rm-{id}"), "×", 0x262c38, 0x7f1d1d, MUTED)
+            action_button(format!("rm-{id}"), "×", SECONDARY_BG, 0xfecaca, 0x64748b)
                 .w(px(28.))
                 .h(px(28.))
                 .px(px(0.))
@@ -1106,9 +1175,9 @@ impl AppView {
         };
 
         div()
-            .bg(rgb(CARD))
+            .bg(rgba(CARD))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgba(BORDER))
             .rounded_md()
             .p_3()
             .flex()
@@ -1145,7 +1214,7 @@ impl AppView {
                 div()
                     .w_full()
                     .h(px(5.))
-                    .bg(rgb(0x0c0e13))
+                    .bg(rgba(TRACK_BG))
                     .rounded_full()
                     .overflow_hidden()
                     .child(
@@ -1161,7 +1230,7 @@ impl AppView {
                 el.child(
                     div()
                         .text_size(px(11.))
-                        .text_color(rgb(0x6b7385))
+                        .text_color(rgb(FAINT))
                         .truncate()
                         .child(url_line),
                 )
@@ -1213,7 +1282,7 @@ impl AppView {
                 div()
                     .text_size(px(12.))
                     .line_height(px(18.))
-                    .text_color(rgb(0xc3c9d6))
+                    .text_color(rgb(LOG_TEXT))
                     .child(l)
                     .into_any_element()
             })
@@ -1222,9 +1291,9 @@ impl AppView {
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(rgb(PANEL))
+            .bg(rgba(PANEL))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgba(BORDER))
             .rounded_lg()
             .p_3()
             .flex()
@@ -1270,9 +1339,9 @@ enum Toggle {
 
 fn panel() -> Div {
     div()
-        .bg(rgb(PANEL))
+        .bg(rgba(PANEL))
         .border_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgba(BORDER))
         .rounded_lg()
         .p_4()
         .w_full()
@@ -1304,9 +1373,9 @@ fn text_colored(text: impl Into<SharedString>, color: u32, size: f32) -> Div {
 
 fn input_shell() -> Div {
     div()
-        .bg(rgb(INPUT_BG))
+        .bg(rgba(INPUT_BG))
         .border_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgba(BORDER))
         .rounded_md()
         .text_color(rgb(TEXT))
         .flex()
@@ -1328,12 +1397,12 @@ fn action_button(
         .h(px(34.))
         .px(px(14.))
         .rounded_md()
-        .bg(rgb(base))
+        .bg(rgba(base))
         .text_color(rgb(fg))
         .text_size(px(13.))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .hover(move |s| s.bg(rgb(hover)))
+        .hover(move |s| s.bg(rgba(hover)))
         .active(move |s| s.opacity(0.85))
         .child(label.into())
 }
@@ -1346,7 +1415,7 @@ fn chip_button(
     // `listener` here is produced by `cx.listener`; its concrete type already
     // carries the entity handle, so a simple wrapper div can attach it.
     let _ = &listener;
-    action_button(id, label, 0x202634, 0x2a3142, TEXT)
+    action_button(id, label, SECONDARY_BG, SECONDARY_HOVER, TEXT)
         .h(px(30.))
         .px(px(10.))
         .on_click(listener)
@@ -1359,9 +1428,9 @@ fn toggle_chip(
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let (bg, border, fg) = if on {
-        (0x1e3a5f, ACCENT, 0xdbeafe)
+        (ACCENT_SOFT, ACCENT, ACCENT_SOFT_FG)
     } else {
-        (0x161a22, BORDER, MUTED)
+        (0xffffff80, BORDER, MUTED)
     };
     div()
         .id(id)
@@ -1371,9 +1440,9 @@ fn toggle_chip(
         .h(px(30.))
         .px(px(10.))
         .rounded_md()
-        .bg(rgb(bg))
+        .bg(rgba(bg))
         .border_1()
-        .border_color(rgb(border))
+        .border_color(rgba(border))
         .text_color(rgb(fg))
         .text_size(px(12.5))
         .cursor_pointer()
@@ -1383,7 +1452,7 @@ fn toggle_chip(
                 .w(px(7.))
                 .h(px(7.))
                 .rounded_full()
-                .bg(rgb(if on { ACCENT } else { 0x4b5563 })),
+                .bg(rgb(if on { ACCENT } else { 0x94a3b8 })),
         )
         .child(label)
         .on_click(listener)

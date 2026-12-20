@@ -34,7 +34,7 @@ actions!(
     ]
 );
 
-pub const CURSOR_COLOR: u32 = 0x60a5fa;
+pub const CURSOR_COLOR: u32 = 0x2563eb;
 
 pub struct TextInput {
     focus_handle: FocusHandle,
@@ -521,7 +521,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), hsla(0., 0., 0.55, 0.75))
+            (input.placeholder.clone(), hsla(0., 0., 0.42, 0.70))
         } else {
             (content, style.color)
         };
@@ -591,7 +591,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x60a5fa40),
+                    rgba(0x2563eb33),
                 )),
                 None,
             )
