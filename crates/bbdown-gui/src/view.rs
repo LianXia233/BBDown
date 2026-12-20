@@ -68,11 +68,7 @@ pub fn run() {
                 crate::text_input::SelectRight,
                 Some("TextInput"),
             ),
-            gpui::KeyBinding::new(
-                "secondary-a",
-                crate::text_input::SelectAll,
-                Some("TextInput"),
-            ),
+            gpui::KeyBinding::new("ctrl-a", crate::text_input::SelectAll, Some("TextInput")),
             gpui::KeyBinding::new("home", crate::text_input::Home, Some("TextInput")),
             gpui::KeyBinding::new("end", crate::text_input::End, Some("TextInput")),
             gpui::KeyBinding::new(
@@ -80,9 +76,9 @@ pub fn run() {
                 crate::text_input::ShowCharacterPalette,
                 Some("TextInput"),
             ),
-            gpui::KeyBinding::new("secondary-v", crate::text_input::Paste, Some("TextInput")),
-            gpui::KeyBinding::new("secondary-c", crate::text_input::Copy, Some("TextInput")),
-            gpui::KeyBinding::new("secondary-x", crate::text_input::Cut, Some("TextInput")),
+            gpui::KeyBinding::new("ctrl-v", crate::text_input::Paste, Some("TextInput")),
+            gpui::KeyBinding::new("ctrl-c", crate::text_input::Copy, Some("TextInput")),
+            gpui::KeyBinding::new("ctrl-x", crate::text_input::Cut, Some("TextInput")),
         ]);
 
         cx.on_window_closed(|cx, _| {
