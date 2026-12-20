@@ -1,25 +1,103 @@
+<div align="center">
+
+<img src="crates/bbdown-gui/assets/app-icon.png" width="112" alt="BBDown 图标" />
+
 # BBDown
 
-BBDown 的 Rust + Tokio 重写版：一个面向哔哩哔哩的视频、番剧、课程与弹幕下载器。
+**Rust + Tokio 编写的哔哩哔哩视频、番剧、课程与弹幕下载器**
 
-解析、选流、下载、混流、清理全部在同一个异步运行时内完成；下载后端可切换，混流统一交给 ffmpeg，不使用全局可变状态。
+解析、选流、下载、混流在同一个异步运行时内完成，提供命令行与 Windows 原生桌面端。
 
-## 功能
+[![CI](https://github.com/LianXia233/BBDown/actions/workflows/ci.yml/badge.svg)](https://github.com/LianXia233/BBDown/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/badge/release-latest-2563eb)](https://github.com/LianXia233/BBDown/releases/tag/latest)
+[![License](https://img.shields.io/github/license/LianXia233/BBDown?color=22c55e)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-1.80%2B-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0ea5e9)](#-安装)
 
-- 视频：普通稿件、分P、互动视频、番剧、课程、国际版剧集
-- 列表：收藏夹、合集、系列、UP 主投稿（导出地址清单）
-- 接口：Web、TV、APP gRPC、国际版
-- 画质：清晰度与编码优先级、交互选流、仅音视频、仅字幕/封面/弹幕
-- 轨道：视频、音频、杜比、FLAC、背景音频、角色配音
-- 混流：ffmpeg，写入标题、简介、UP 主、章节、封面、字幕
-- 弹幕：XML 与 ASS 同时输出
-- 下载：原生分片、FluxDown、aria2，支持断点续传
-- 登录：WEB / TV 扫码，凭据保存到本地
-- 服务：内置 HTTP 任务接口，Bearer token 鉴权
+[下载 Windows 桌面端](https://github.com/LianXia233/BBDown/releases/download/latest/bbdown-windows-x86_64-gui.exe) ·
+[下载命令行版](https://github.com/LianXia233/BBDown/releases/tag/latest) ·
+[问题反馈](https://github.com/LianXia233/BBDown/issues)
 
-## 安装
+</div>
 
-要求 Rust 1.80+ 与 ffmpeg（需在 `PATH`，或用 `--ffmpeg-path` 指定）。
+---
+
+## 目录
+
+- [特性概览](#-特性概览)
+- [Windows 桌面端（GPUI GUI）](#-windows-桌面端gpui-gui)
+- [安装](#-安装)
+- [快速开始](#-快速开始)
+- [登录](#-登录)
+- [接口选择](#-接口选择)
+- [列表与批量](#-列表与批量)
+- [下载后端](#-下载后端)
+- [输出与文件名](#-输出与文件名)
+- [配置文件](#-配置文件)
+- [HTTP 服务](#-http-服务)
+- [项目结构](#-项目结构)
+- [开发与贡献](#-开发与贡献)
+- [许可](#-许可)
+
+## ✨ 特性概览
+
+| 类别 | 能力 |
+|---|---|
+| 🎬 视频 | 普通稿件、分P、互动视频、番剧、课程、国际版剧集 |
+| 📚 列表 | 收藏夹、合集、系列、UP 主投稿（可导出地址清单） |
+| 🌐 接口 | Web、TV、APP gRPC、国际版，可自由切换 |
+| 🎞️ 画质与轨道 | 清晰度/编码优先级、交互选流、仅音视频、仅字幕/封面/弹幕；视频、音频、杜比、FLAC、背景音频、角色配音 |
+| 🧩 混流 | ffmpeg 统一混流，写入标题、简介、UP 主、章节、封面、字幕 |
+| 💬 弹幕 | 同时输出 XML 与 ASS |
+| ⚡ 下载 | 原生分片、FluxDown（独立实例）、aria2，支持断点续传与自动回落 |
+| 🔐 登录 | CLI 支持 WEB / TV 扫码，GUI 内置扫码登录，凭据本地保存 |
+| 🖥️ 桌面端 | Windows 原生 GPUI 界面，白色毛玻璃主题、高级设置、任务队列、实时日志 |
+| ☁️ 服务 | 内置 HTTP 任务接口，Bearer Token 鉴权与下载完成回调 |
+
+## 🪟 Windows 桌面端（GPUI GUI）
+
+`crates/bbdown-gui` 是基于 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) 的 Windows 原生桌面应用，单窗口、默认**白色毛玻璃（DWM Acrylic）主题**，并自绘应用图标内嵌到 exe、窗口与任务栏。
+
+### 获取方式
+
+从 [latest Release](https://github.com/LianXia233/BBDown/releases/tag/latest) 下载 `bbdown-windows-x86_64-gui.exe` 直接运行，或本地构建：
+
+```powershell
+cargo build --release -p bbdown-gui
+# 产物：target\release\bbdown-gui.exe
+```
+
+### 界面能力
+
+- **解析预览**：粘贴链接后先「解析」查看标题、UP 主、分P列表与登录态，再「加入队列」
+- **智能链接识别**：支持完整链接、无协议头链接（如 `bilibili.com/video/BV…`）、分享文案中夹带的链接以及裸 `BV`/`av`/`ep` 号
+- **扫码登录**：Cookie 输入框右侧点击「扫码登录」，用 B 站手机 App 扫码确认后自动写入 `BBDown.data` 并填入 Cookie；二维码过期可一键刷新
+- **画质与编码**：一键切换 1080P 高码率 / 4K / 8K / 480P 等清晰度，以及 HEVC / AVC / AV1 编码优先级
+- **任务队列**：串行执行、自绘进度条、实时速度、已下载/总大小、分P计数与后端标识，单页失败不中断其余分P
+- **实时日志**：右侧日志面板，保留最近 400 行
+- **高级设置**（可折叠，自动持久化）：
+  - 下载器：FluxDown（独立实例）/ 原生分片引擎 / aria2 RPC 切换；FluxDown 可配置路径、私有数据目录、是否隔离运行与自动拉起，外部模式可填服务地址与令牌；aria2 可填 RPC 地址与 Token
+  - 引擎与流水线：Web/TV/APP/INTL 接口切换、地区、语言、并发数、分片大小（MiB）、分P间隔、单P/多P 文件名模板，以及仅视频、跳过字幕、跳过封面、简单混流、保留 AI 字幕、记录已下载等开关
+- **输入体验**：超长链接在输入框内水平滚动并裁剪，不再溢出或遮挡按钮
+- **持久化**：设置保存到 `%LOCALAPPDATA%\BBDown\gui\config.json`
+
+GUI 默认使用**内置 FluxDown 的独立实例模式**（见下文），同时内置原生分片引擎作为自动回退。GUI 仅支持 Windows；其它平台编译为占位二进制，不引入 GPUI 依赖。
+
+## 📦 安装
+
+**环境要求**：Rust 1.80+ 与 ffmpeg（需在 `PATH` 中，或用 `--ffmpeg-path` 指定）。
+
+### 方式一：下载预编译二进制
+
+前往 [latest Release](https://github.com/LianXia233/BBDown/releases/tag/latest)：
+
+| 文件 | 平台 | 说明 |
+|---|---|---|
+| `bbdown-windows-x86_64-gui.exe` | Windows x86_64 | GPUI 桌面端 |
+| `bbdown-windows-x86_64.exe` | Windows x86_64 | 命令行版 |
+| `bbdown-linux-x86_64` | Linux x86_64（musl 静态） | 命令行版 |
+
+### 方式二：从源码构建
 
 ```bash
 git clone https://github.com/LianXia233/BBDown.git
@@ -33,29 +111,7 @@ cargo build --release -p bbdown-cli
 cargo install --path crates/bbdown-cli
 ```
 
-## Windows 桌面端（GPUI GUI）
-
-`crates/bbdown-gui` 提供基于 [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui) 的 Windows 原生桌面界面（默认白色毛玻璃主题、单窗口）：
-
-```powershell
-cargo build --release -p bbdown-gui
-# 产物：target\release\bbdown-gui.exe
-```
-
-界面能力：
-
-- 默认**白色毛玻璃（亚克力）主题**：窗口启用 `WindowBackgroundAppearance::Blurred`（DWM Acrylic 模糊），面板/输入框/卡片为半透明白色叠层；同时强制浅色标题栏（`DWMWA_USE_IMMERSIVE_DARK_MODE=0`，Win11 上把标题栏染成近白玻璃色）以匹配内容
-
-- 粘贴链接 / BV / av / ep / 合集空间链接后先「解析」预览（标题、UP 主、分P列表、登录态），再「加入队列」
-- 画质与编码优先级一键切换（1080P 高码率 / 4K / 8K / 1080P / 480P；HEVC / AVC / AV1）
-- 仅音频、下载弹幕、跳过混流、原生下载 / 内置 FluxDown 开关
-- 串行任务队列：自绘进度条、实时速度、已下载 / 总大小、分P计数、后端标识，单页失败不中断其余分P
-- 右侧实时日志（保留最近 400 行）
-- 设置（输出目录、Cookie、ffmpeg 路径）持久化到 `%LOCALAPPDATA%\BBDown\gui\config.json`
-
-GUI 默认使用**内置 FluxDown 的独立实例模式**（见下文），同时内置原生分片引擎作为自动回退。GUI 仅支持 Windows；其它平台编译为占位二进制，不引入 GPUI 依赖。
-
-## 快速开始
+## 🚀 快速开始
 
 ```bash
 # 下载默认画质
@@ -79,11 +135,11 @@ bbdown --danmaku-only -d BV17x411w7KC
 bbdown --cover-only BV17x411w7KC
 ```
 
-不带协议头的 `av` / `BV` / `ep` / `ss` / `md` 编号可以直接作为 URL 传入，完整链接同样支持。
+不带协议头的 `av` / `BV` / `ep` / `ss` / `md` 编号可直接作为 URL 传入；完整链接、无协议头链接以及分享文案中夹带的链接同样支持。
 
-## 登录
+## 🔐 登录
 
-大会员画质、部分番剧与字幕需要登录态。扫码登录会把凭据写到可执行文件同目录：
+大会员画质、部分番剧与字幕需要登录态。CLI 扫码登录会把凭据写到可执行文件同目录：
 
 ```bash
 bbdown login      # WEB，写入 BBDown.data
@@ -104,16 +160,18 @@ bbdown -c "SESSDATA=xxx; bili_jct=yyy; buvid3=zzz" BV17x411w7KC
 bbdown -T -t "<access_token>" BV17x411w7KC
 ```
 
-## 接口选择
+> GUI 用户可直接在设置卡片中点击「扫码登录」，无需命令行。
+
+## 🌐 接口选择
 
 | 参数 | 接口 | 适用场景 |
 |---|---|---|
 | 默认 | Web | 普通稿件、番剧、课程 |
 | `-T` | TV | 更高画质，需要 TV 登录态 |
 | `-A` | APP gRPC | 杜比、配音轨道；无 token 通常只有 360P |
-| `-I` | 国际版 | 港澳台/东南亚剧集，可配合 `--area hk|tw|th` |
+| `-I` | 国际版 | 港澳台/东南亚剧集，可配合 `--area hk\|tw\|th` |
 
-## 列表与批量
+## 📚 列表与批量
 
 ```bash
 # 收藏夹
@@ -127,7 +185,7 @@ bbdown "https://space.bilibili.com/392959666/lists/1560264?type=series"
 bbdown "https://space.bilibili.com/392959666"
 ```
 
-## 下载后端
+## ⚡ 下载后端
 
 `--downloader auto|native|fluxdown|aria2`，默认 `auto`：优先 FluxDown，其次 aria2，都不可用时使用原生引擎。
 
@@ -193,7 +251,7 @@ bbdown --downloader aria2 \
 
 Cookie、Referer、User-Agent 通过 RPC 的结构化 header 传递，不拼接命令行。
 
-## 输出与文件名
+## 📁 输出与文件名
 
 `-F` 控制单P文件名，`-M` 控制多P文件名。占位符大小写敏感：
 
@@ -221,7 +279,7 @@ Cookie、Referer、User-Agent 通过 RPC 的结构化 header 传递，不拼接�
 - `--delay-per-page`：分P之间等待秒数
 - `--save-archives-to-file`：记录已下载 aid，后续自动跳过
 
-## 配置文件
+## ⚙️ 配置文件
 
 默认读取当前目录或可执行文件同目录的 `BBDown.config`，也可用 `--config-file` 指定。每行一个参数：
 
@@ -235,7 +293,7 @@ Cookie、Referer、User-Agent 通过 RPC 的结构化 header 传递，不拼接�
 
 命令行显式传入的参数优先于配置文件。
 
-## HTTP 服务
+## ☁️ HTTP 服务
 
 ```bash
 BBDOWN_API_TOKEN="<your-token>" bbdown serve --listen 127.0.0.1:23333
@@ -277,11 +335,11 @@ GET  /remove-finished/failed
 
 任务完成后可向 `callbackWebHook` 发送结果。`workDir` 会拒绝绝对路径与 `..`。
 
-## 项目结构
+## 🗂️ 项目结构
 
 ```text
 crates/
-├── bbdown-core       # URL/ID 解析、WBI、接口客户端、playurl、字幕、弹幕、模板
+├── bbdown-core       # URL/ID 解析、WBI、接口客户端、playurl、字幕、弹幕、模板、扫码登录
 ├── bbdown-download   # native 分片引擎、aria2 RPC、FluxDown REST（含独立实例模式）、后端选择
 ├── bbdown-mux        # ffmpeg 参数、混流、章节、封面、字幕、FLV 拼接
 ├── bbdown-engine     # UI 无关的任务流水线：preview / run_job / 事件流
@@ -299,20 +357,22 @@ crates/
 - 被下载任务的工作目录不会 `set_current_dir`，所有路径按任务根目录绝对化，适合同进程并发
 - DASH 主源失败时按备选地址自动切换；批量分P单页失败继续处理其余页并汇总结果
 
-## 开发
+## 🛠️ 开发与贡献
+
+欢迎提交 Issue 与 Pull Request，参与前请阅读 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo test --workspace --locked
 ```
 
-测试覆盖 BV 转换、WBI 参数、模板渲染、分片续传、FluxDown REST（含独立实例默认值校验）、APP protobuf、HTTP 服务鉴权与路径校验。
+测试覆盖 BV 转换、输入链接解析（含无协议头/分享文案）、WBI 参数、模板渲染、分片续传、FluxDown REST（含独立实例默认值校验）、APP protobuf、HTTP 服务鉴权与路径校验。
 
-GitHub Actions 在 Windows 上额外对 `bbdown-gui` 运行 `cargo clippy --all-targets -- -D warnings` 并构建 `bbdown-gui.exe`，随 Release 一起发布为 `bbdown-windows-x86_64-gui.exe`。Linux 上 `bbdown-gui` 编译为占位程序，不影响工作区测试。
+GitHub Actions（**仅使用 Node24 原生版 actions**）在 Linux 上运行格式检查、Clippy 与测试；在 Windows 上额外对 `bbdown-gui` 运行 `cargo clippy --all-targets -- -D warnings` 并构建 `bbdown-gui.exe`，随 Release 一起发布为 `bbdown-windows-x86_64-gui.exe`。Linux 上 `bbdown-gui` 编译为占位程序，不影响工作区测试。
 
-## 许可
+## 📄 许可
 
-MIT，见 [LICENSE](LICENSE)。
+[MIT](LICENSE) © 2020 nilaoda 及贡献者。
 
 通过独立进程与官方 HTTP API 调用 FluxDown，不链接其库；分发或修改 FluxDown 时请遵守其 AGPL-3.0。

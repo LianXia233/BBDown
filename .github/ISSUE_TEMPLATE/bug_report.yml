@@ -1,0 +1,70 @@
+name: 🐛 Bug 报告
+description: 报告一个可复现的问题（崩溃、下载失败、界面异常等）
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先搜索已有 Issue，并**不要**在日志中粘贴真实 Cookie、Token 等敏感信息。
+  - type: dropdown
+    id: component
+    attributes:
+      label: 涉及组件
+      options:
+        - Windows 桌面端（bbdown-gui）
+        - 命令行（bbdown）
+        - HTTP 服务（bbdown serve）
+        - 下载引擎（native / FluxDown / aria2）
+        - 其它
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本 / 提交
+      description: Release 标签、GUI 版本或 commit 哈希
+      placeholder: 例如 latest / 1147f94
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: 操作系统
+      placeholder: 例如 Windows 11 26100 / Ubuntu 24.04
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 问题描述
+      description: 实际发生了什么？期望的结果是什么？
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      description: 尽量提供最小可复现步骤与示例链接（BV 号或 URL）
+      placeholder: |
+        1. 运行 ...
+        2. 粘贴 ...
+        3. 出现 ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志 / 截图
+      description: GUI 可附 `%LOCALAPPDATA%\BBDown\gui\crash.log` 或界面截图；请先脱敏
+      render: text
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 检查项
+      options:
+        - label: 我已搜索过已有 Issue，没有找到相同问题
+          required: true
+        - label: 我已确认日志中不包含真实的 Cookie / Token
+          required: true
