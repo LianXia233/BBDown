@@ -4,15 +4,16 @@
 
 # BBDown
 
-**Rust + Tokio 编写的哔哩哔哩视频、番剧、课程与弹幕下载器**
+**基于 [nilaoda/BBDown](https://github.com/nilaoda/BBDown) 的 Rust + Tokio 重写版**
 
-解析、选流、下载、混流在同一个异步运行时内完成，提供命令行与 Windows 原生桌面端。
+哔哩哔哩视频、番剧、课程与弹幕下载器：解析、选流、下载、混流在同一个异步运行时内完成，提供命令行与 Windows 原生桌面端。
 
 [![CI](https://github.com/LianXia233/BBDown/actions/workflows/ci.yml/badge.svg)](https://github.com/LianXia233/BBDown/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/badge/release-latest-2563eb)](https://github.com/LianXia233/BBDown/releases/tag/latest)
 [![License](https://img.shields.io/github/license/LianXia233/BBDown?color=22c55e)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.80%2B-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0ea5e9)](#-安装)
+[![Fork of nilaoda/BBDown](https://img.shields.io/badge/fork-nilaoda%2FBBDown-6b7280?logo=github)](https://github.com/nilaoda/BBDown)
 
 [下载 Windows 桌面端](https://github.com/LianXia233/BBDown/releases/download/latest/bbdown-windows-x86_64-gui.exe) ·
 [下载命令行版](https://github.com/LianXia233/BBDown/releases/tag/latest) ·
@@ -371,8 +372,10 @@ cargo test --workspace --locked
 
 GitHub Actions（**仅使用 Node24 原生版 actions**）在 Linux 上运行格式检查、Clippy 与测试；在 Windows 上额外对 `bbdown-gui` 运行 `cargo clippy --all-targets -- -D warnings` 并构建 `bbdown-gui.exe`，随 Release 一起发布为 `bbdown-windows-x86_64-gui.exe`。Linux 上 `bbdown-gui` 编译为占位程序，不影响工作区测试。
 
-## 📄 许可
+## 🙏 致谢与许可
 
-[MIT](LICENSE) © 2020 nilaoda 及贡献者。
+本项目是 [nilaoda/BBDown](https://github.com/nilaoda/BBDown) 的 **Fork**，在其设计、接口逻辑与使用方式的基础上，使用 Rust + Tokio 进行了重写，并扩展了 GPUI Windows 桌面端、独立 FluxDown 实例、扫码登录与高级设置等能力。感谢原项目作者 nilaoda 及所有贡献者。
+
+本项目与原项目均采用 [MIT](LICENSE) 许可，原始版权归 nilaoda（2020）所有，Rust 重写与新增部分的版权归 LianXia233 及贡献者所有。
 
 通过独立进程与官方 HTTP API 调用 FluxDown，不链接其库；分发或修改 FluxDown 时请遵守其 AGPL-3.0。
