@@ -376,7 +376,7 @@ GitHub Actions（**仅使用 Node24 原生版 actions**）在 Linux 上运行格
 
 ## 🙏 致谢与许可
 
-本项目是 [nilaoda/BBDown](https://github.com/nilaoda/BBDown) 的 **Fork**，在其设计、接口逻辑与使用方式的基础上，使用 Rust + Tokio 进行了重写，并扩展了 GPUI Windows 桌面端、独立 FluxDown 实例、扫码登录与高级设置等能力。感谢原项目作者 nilaoda 及所有贡献者。
+本项目是 [nilaoda/BBDown](https://github.com/nilaoda/BBDown) 的 **Fork**，在其设计、接口逻辑与使用方式的基础上，使用 Rust + Tokio 进行了重写，并扩展了 GPUI Windows 桌面端、独立 FluxDown 实例等能力。感谢原项目作者 nilaoda 及所有贡献者。
 
 本项目与原项目均采用 [MIT](LICENSE) 许可，原始版权归 nilaoda（2020）所有，Rust 重写与新增部分的版权归 LianXia233 及贡献者所有。
 
